@@ -17,11 +17,17 @@ function cloneJson(value) {
  * path and protect the containing directory as application data.
  */
 export class FileMessageStore {
-  constructor({ filePath } = {}) {
+  constructor({ filePath, maxJournalBytes = 64 * 1024 * 1024, maxRecordBytes = 1024 * 1024 } = {}) {
     if (typeof filePath !== "string" || filePath.length === 0) {
       throw new TypeError("filePath must be a non-empty path");
     }
+    if (!Number.isSafeInteger(maxJournalBytes) || maxJournalBytes < 1) throw new RangeError("maxJournalBytes must be a positive safe integer");
+    if (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes < 1 || maxRecordBytes > maxJournalBytes) throw new RangeError("maxRecordBytes must be a positive safe integer no larger than maxJournalBytes");
     this.filePath = path.resolve(filePath);
+    this.maxJournalBytes = maxJournalBytes;
+    this.maxRecordBytes = maxRecordBytes;
+    this.journalBytes = 0;
+    this.writeFailed = false;
     this.handle = null;
     this.outbox = new Map();
     this.inbox = new Map();
@@ -36,9 +42,12 @@ export class FileMessageStore {
       const data = await this.handle.readFile({ encoding: "utf8" });
       const lastNewline = data.lastIndexOf("\n");
       const complete = lastNewline === -1 ? "" : data.slice(0, lastNewline + 1);
+      this.journalBytes = Buffer.byteLength(complete, "utf8");
       if (complete.length !== data.length) {
-        await this.handle.truncate(Buffer.byteLength(complete, "utf8"));
+        await this.handle.truncate(this.journalBytes);
+        await this.handle.sync();
       }
+      this.writeFailed = false;
       for (const line of complete.split("\n")) {
         if (!line) continue;
         let event;
@@ -137,6 +146,11 @@ export class FileMessageStore {
 
   #assertOpen() {
     if (!this.handle) throw new Error("Message store is not open");
+  }
+
+  #assertWritable() {
+    this.#assertOpen();
+    if (this.writeFailed) throw new Error("Message store is write-failed; close and reopen it to recover the journal");
   }
 
   async #append(event) {
