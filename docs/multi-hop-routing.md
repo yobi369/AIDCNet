@@ -4,7 +4,7 @@ AIDCNet includes an opt-in, manually configured `MeshRouter` layered over the ex
 
 - Construct it with `new MeshRouter({ peer, routes, maxHops, onDeliver, onError })` and call `.start()` to attach it to the peer.
 - Configure static routes as `{ finalPeerId: nextHopPeerId }`, or call `router.setRoute(finalPeerId, nextHopPeerId)`.
-- `await router.send(finalPeerId, body)` sends through the configured next hop. Its result confirms acceptance by the first hop, not end-to-end delivery.
+- `await router.send(finalPeerId, body)` sends through the configured next hop and waits for each downstream router handler and the final `onDeliver` callback to complete. The result is an end-to-end in-process completion acknowledgement, not durable delivery.
 - Routed messages carry a random route ID, an explicit hop budget, and a visited-peer list to reject loops. A bounded, expiring in-memory cache rejects duplicate route IDs.
 - Each transport hop is authenticated by `MeshPeer`; the final peer delivers to `onDeliver`.
 
