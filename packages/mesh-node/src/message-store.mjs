@@ -155,10 +155,21 @@ export class FileMessageStore {
 
   async #append(event) {
     const operation = this.writeChain.then(async () => {
-      this.#assertOpen();
+      this.#assertWritable();
       const line = JSON.stringify(event) + "\n";
-      await this.handle.writeFile(line);
-      await this.handle.sync();
+      const bytes = Buffer.byteLength(line, "utf8");
+      if (bytes > this.maxRecordBytes) throw new RangeError("Message journal record exceeds maxRecordBytes");
+      if (this.journalBytes + bytes > this.maxJournalBytes) throw new RangeError("Message journal exceeds maxJournalBytes");
+      try {
+        await this.handle.writeFile(line);
+        await this.handle.sync();
+      } catch (error) {
+        // A failed write or sync may leave a partial or non-durable tail.
+        // Refuse further appends until startup recovery inspects the journal.
+        this.writeFailed = true;
+        throw error;
+      }
+      this.journalBytes += bytes;
       this.#apply(event);
     });
     this.writeChain = operation.catch(() => {});
