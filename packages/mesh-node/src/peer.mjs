@@ -120,6 +120,10 @@ export class MeshPeer {
    */
   async sendDurable(to, payload, { id = randomUUID() } = {}) {
     if (!this.messageStore) throw new Error("A messageStore is required for durable sending");
+    if (!this.peers.has(to)) throw new Error("Unknown destination peer");
+    if (!isPlainObject(payload)) throw new TypeError("Payload must be a JSON object");
+    if (typeof id !== "string" || id.length < 1 || id.length > 128) throw new TypeError("Message id must be a non-empty string of at most 128 characters");
+    if (!this.tlsOptions && !this.allowInsecure) throw new Error("TLS is required unless allowInsecure is explicitly enabled");
     await this.messageStore.enqueue({ id, destination: to, payload });
     const receipt = await this.send(to, payload, { id });
     await this.messageStore.markOutboxDelivered(id, receipt);
