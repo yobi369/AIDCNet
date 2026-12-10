@@ -137,8 +137,8 @@ export class MeshPeer {
       try {
         await this.messageStore.recordOutboxFailure(id, {
           error: error instanceof Error ? error.message : String(error),
-          maxAttempts,
-          backoffMs,
+          maxAttempts: queued.maxAttempts ?? maxAttempts,
+          backoffMs: queued.backoffMs ?? backoffMs,
         });
       } catch (storeError) {
         throw new AggregateError([error, storeError], "Send failed and its retry state could not be persisted");
@@ -171,8 +171,8 @@ export class MeshPeer {
         const updated = await this.messageStore.recordOutboxFailure(item.message.id, {
           error: error instanceof Error ? error.message : String(error),
           attemptedAt: now,
-          maxAttempts,
-          backoffMs,
+          maxAttempts: item.maxAttempts ?? maxAttempts,
+          backoffMs: item.backoffMs ?? backoffMs,
         });
         results.push({
           id: item.message.id,
