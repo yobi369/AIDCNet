@@ -22,7 +22,7 @@ The journal persists two state machines:
 - **Outbox:** `pending` after enqueue; `delivered` after a successful remote completion acknowledgement.
 - **Inbox:** `pending` after durable acceptance; `completed` after the application handler resolves.
 
-A message ID is unique within each journal state machine. On startup, complete records are replayed. An incomplete final line is treated as a torn append and truncated. A corrupt complete record fails startup closed rather than silently discarding history.
+A message ID is unique within each journal state machine. On startup, complete records are replayed. An incomplete final line is treated as a torn append and truncated; the truncation is synced before the store becomes available. A corrupt complete record fails startup closed rather than silently discarding history. Existing journals are checked against configured storage and record limits during recovery.
 
 ## Delivery semantics
 
@@ -36,9 +36,9 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 
 - One process must own a journal path. There is no inter-process lock or distributed coordination.
 - No automatic retry worker, bounded attempt counter, exponential backoff, expiry, or dead-letter queue.
-- No journal compaction, rotation, maximum journal size, or disk quota policy.
+- No journal compaction or rotation. The configured byte cap bounds growth but does not reclaim completed records.
 - No encryption at rest or explicit secure-file-permission policy.
-- No crash-injection or disk-full test matrix yet.
+- Unit coverage simulates an append I/O failure and verifies that the store refuses further writes until reopen. This is not a full disk-full or power-loss test matrix.
 - The transport nonce replay cache remains in memory and resets on restart; durable inbox IDs provide a separate duplicate check but do not replace a durable cryptographic replay database.
 - No multi-host replication, consensus, or cross-system transactional guarantee.
 - Route metadata remains hop-by-hop and is not an end-to-end signed application protocol.

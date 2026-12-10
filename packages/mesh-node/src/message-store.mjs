@@ -17,11 +17,17 @@ function cloneJson(value) {
  * path and protect the containing directory as application data.
  */
 export class FileMessageStore {
-  constructor({ filePath } = {}) {
+  constructor({ filePath, maxJournalBytes = 64 * 1024 * 1024, maxRecordBytes = 1024 * 1024 } = {}) {
     if (typeof filePath !== "string" || filePath.length === 0) {
       throw new TypeError("filePath must be a non-empty path");
     }
+    if (!Number.isSafeInteger(maxJournalBytes) || maxJournalBytes < 1) throw new RangeError("maxJournalBytes must be a positive safe integer");
+    if (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes < 1 || maxRecordBytes > maxJournalBytes) throw new RangeError("maxRecordBytes must be a positive safe integer no larger than maxJournalBytes");
     this.filePath = path.resolve(filePath);
+    this.maxJournalBytes = maxJournalBytes;
+    this.maxRecordBytes = maxRecordBytes;
+    this.journalBytes = 0;
+    this.writeFailed = false;
     this.handle = null;
     this.outbox = new Map();
     this.inbox = new Map();
@@ -36,11 +42,16 @@ export class FileMessageStore {
       const data = await this.handle.readFile({ encoding: "utf8" });
       const lastNewline = data.lastIndexOf("\n");
       const complete = lastNewline === -1 ? "" : data.slice(0, lastNewline + 1);
+      this.journalBytes = Buffer.byteLength(complete, "utf8");
+      if (this.journalBytes > this.maxJournalBytes) throw new RangeError("Existing message journal exceeds maxJournalBytes");
       if (complete.length !== data.length) {
-        await this.handle.truncate(Buffer.byteLength(complete, "utf8"));
+        await this.handle.truncate(this.journalBytes);
+        await this.handle.sync();
       }
+      this.writeFailed = false;
       for (const line of complete.split("\n")) {
         if (!line) continue;
+        if (Buffer.byteLength(line, "utf8") > this.maxRecordBytes) throw new RangeError("Existing message journal record exceeds maxRecordBytes");
         let event;
         try { event = JSON.parse(line); } catch {
           throw new Error("Message journal contains a corrupt complete record; refusing unsafe recovery");
@@ -139,12 +150,28 @@ export class FileMessageStore {
     if (!this.handle) throw new Error("Message store is not open");
   }
 
+  #assertWritable() {
+    this.#assertOpen();
+    if (this.writeFailed) throw new Error("Message store is write-failed; close and reopen it to recover the journal");
+  }
+
   async #append(event) {
     const operation = this.writeChain.then(async () => {
-      this.#assertOpen();
+      this.#assertWritable();
       const line = JSON.stringify(event) + "\n";
-      await this.handle.writeFile(line);
-      await this.handle.sync();
+      const bytes = Buffer.byteLength(line, "utf8");
+      if (bytes > this.maxRecordBytes) throw new RangeError("Message journal record exceeds maxRecordBytes");
+      if (this.journalBytes + bytes > this.maxJournalBytes) throw new RangeError("Message journal exceeds maxJournalBytes");
+      try {
+        await this.handle.writeFile(line);
+        await this.handle.sync();
+      } catch (error) {
+        // A failed write or sync may leave a partial or non-durable tail.
+        // Refuse further appends until startup recovery inspects the journal.
+        this.writeFailed = true;
+        throw error;
+      }
+      this.journalBytes += bytes;
       this.#apply(event);
     });
     this.writeChain = operation.catch(() => {});
