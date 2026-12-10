@@ -60,7 +60,8 @@ export class FileMessageStore {
       }) + "\n");
       await this.lockHandle.sync();
       this.lockReady = true;
-      this.handle = await open(this.filePath, "a+");
+      this.handle = await open(this.filePath, "a+", 0o600);
+      await this.handle.chmod(0o600);
       const data = await this.handle.readFile({ encoding: "utf8" });
       const lastNewline = data.lastIndexOf("\n");
       const complete = lastNewline === -1 ? "" : data.slice(0, lastNewline + 1);
@@ -154,7 +155,8 @@ export class FileMessageStore {
         await oldHandle.close();
         await rename(tempPath, this.filePath);
         replaced = true;
-        this.handle = await open(this.filePath, "a+");
+        this.handle = await open(this.filePath, "a+", 0o600);
+            await this.handle.chmod(0o600);
         this.journalBytes = bytes;
         const directoryHandle = await open(path.dirname(this.filePath), "r");
         try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
