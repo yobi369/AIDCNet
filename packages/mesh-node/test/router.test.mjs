@@ -33,10 +33,13 @@ test("routes a message across three separate peer instances over two TCP hops", 
   const aliceRouter = new MeshRouter({ peer: peers.alice, routes: { charlie: "bob" } }).start();
 
   const sent = await aliceRouter.send("charlie", { kind: "distributed-ping", sequence: 9 });
+  let timeout;
   const result = await Promise.race([
     delivered,
-    new Promise((_, reject) => setTimeout(() => reject(new Error("Multi-hop delivery timed out")), 2000)),
-  ]);
+    new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("Multi-hop delivery timed out")), 2000);
+    }),
+  ]).finally(() => clearTimeout(timeout));
   assert.ok(sent.id);
   assert.equal(result.source, "alice");
   assert.equal(result.destination, "charlie");
