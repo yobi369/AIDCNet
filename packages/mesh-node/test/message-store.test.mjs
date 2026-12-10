@@ -221,6 +221,8 @@ test("persists bounded retry attempts, dead-letters, and supports explicit redri
   await store.close();
   store = await new FileMessageStore({ filePath }).open();
   assert.equal(store.listDeadLetterOutbox()[0].lastError, "still offline");
+  assert.equal(store.listDeadLetterOutbox()[0].maxAttempts, 2);
+  assert.equal(store.listDeadLetterOutbox()[0].backoffMs, 500);
   await assert.rejects(
     store.recordOutboxFailure("will-dead-letter", { error: "not allowed" }),
     /Only pending outbox messages/,
