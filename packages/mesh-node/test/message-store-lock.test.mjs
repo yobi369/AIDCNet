@@ -1,4 +1,15 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { FileMessageStore } from "../src/message-store.mjs";
 
+async function fixture(t) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "aidcnet-lock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return { filePath: path.join(directory, "messages.journal") };
+}
 
 test("enforces one active writer for a journal path and releases ownership on close", async (t) => {
   const { filePath } = await fixture(t);
