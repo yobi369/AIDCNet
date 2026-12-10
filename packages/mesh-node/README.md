@@ -20,9 +20,9 @@ Plaintext mode requires explicit `allowInsecure: true`; use it only for isolated
 
 ## Important limitations
 
-This is a research milestone and has not undergone an independent security audit. The implementation does not provide automated certificate issuance/rotation/revocation, secure key distribution, durable replay protection, persistent delivery, retry/deduplication semantics, backpressure, connection-flood controls, peer discovery, membership consensus, production-grade multi-hop routing, or application-level authorization. The replay cache is process-local and resets on restart. A transport acknowledgement means envelope acceptance, not durable business completion. Do not expose it to the public internet or use it for sensitive production workloads.
+This is a research milestone and has not undergone an independent security audit. The implementation does not provide automated certificate issuance/rotation/revocation, secure key distribution, durable replay protection, transport-integrated persistent delivery and retry scheduling, backpressure, connection-flood controls, peer discovery, membership consensus, production-grade multi-hop routing, or application-level authorization. The replay cache is process-local and resets on restart. A positive transport acknowledgement means the receiving peer's configured in-process message handler completed successfully. With `MeshRouter`, this completion is awaited across forwarding hops, including the final `onDeliver` callback. This is still volatile: no message or handler state is persisted, and a process crash can lose work. Do not expose it to the public internet or use it for sensitive production workloads.
 
-See [the threat model](../../docs/THREAT_MODEL.md), [protocol notes](../../docs/PROTOCOL.md), and [validation plan](../../docs/VALIDATION_PLAN.md).
+A first local append-only persistence primitive, `FileMessageStore`, is now available from `src/message-store.mjs`. It persists outbox/inbox state and recovers after restart, but it is not yet connected to `MeshPeer` or `MeshRouter`; it does not itself retry or deliver messages. See [durable delivery design and limitations](../../docs/DURABLE_DELIVERY.md), [the threat model](../../docs/THREAT_MODEL.md), [protocol notes](../../docs/PROTOCOL.md), and [validation plan](../../docs/VALIDATION_PLAN.md).
 
 ## Run tests
 
@@ -83,4 +83,4 @@ const router = new MeshRouter({
 
 Register the next-hop peer (here, `node-b`) on the underlying transport before sending. Configure each forwarding peer's own route to the final destination. Call `router.stop()` when shutting down the routing overlay.
 
-The sender's `send()` result confirms acceptance by the first hop only; it is not proof of final delivery. Route metadata is not end-to-end signed, routes are static, and deduplication resets on process restart. See [multi-hop routing notes](../../docs/multi-hop-routing.md). This feature is experimental and not production-ready.
+The sender's `send()` result waits for the downstream router handlers and final `onDeliver` callback to complete across the configured route. This is an in-process completion acknowledgement only, not durable delivery: crashes, lost connections after side effects, or non-idempotent handlers can still produce loss or duplicate effects. Route metadata is not end-to-end signed, routes are static, and deduplication resets on process restart. See [multi-hop routing notes](../../docs/multi-hop-routing.md). This feature is experimental and not production-ready.

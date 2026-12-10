@@ -4,7 +4,7 @@ AIDCNet includes an opt-in, manually configured `MeshRouter` layered over the ex
 
 - Construct it with `new MeshRouter({ peer, routes, maxHops, onDeliver, onError })` and call `.start()` to attach it to the peer.
 - Configure static routes as `{ finalPeerId: nextHopPeerId }`, or call `router.setRoute(finalPeerId, nextHopPeerId)`.
-- `await router.send(finalPeerId, body)` sends through the configured next hop. Its result confirms acceptance by the first hop, not end-to-end delivery.
+- `await router.send(finalPeerId, body)` sends through the configured next hop and waits for each downstream router handler and the final `onDeliver` callback to complete. The result is an end-to-end in-process completion acknowledgement, not durable delivery.
 - Routed messages carry a random route ID, an explicit hop budget, and a visited-peer list to reject loops. A bounded, expiring in-memory cache rejects duplicate route IDs.
 - Each transport hop is authenticated by `MeshPeer`; the final peer delivers to `onDeliver`.
 
@@ -36,4 +36,4 @@ Register each next-hop peer on the underlying `MeshPeer` with its address and un
 
 ## Limitations
 
-This is a research prototype, not a production routing protocol. Routes and peer allowlists are provisioned manually. There is no discovery, consensus, congestion control, durable queue, retry, end-to-end origin signature, application authorization, or certificate/secret rotation. Hop-by-hop acknowledgements confirm acceptance by the immediate next peer, not final delivery. Duplicate tracking is in memory and resets on restart. Do not expose the insecure transport option to untrusted networks.
+This is a research prototype, not a production routing protocol. Routes and peer allowlists are provisioned manually. There is no discovery, consensus, congestion control, durable queue, retry, end-to-end origin signature, application authorization, or certificate/secret rotation. A successful acknowledgement propagates completion of the downstream handler (including final `onDeliver`) back through the route. It is not durable: process crashes, lost responses after side effects, and non-idempotent handlers can still cause loss or duplicate effects. Duplicate tracking is in memory and resets on restart. Do not expose the insecure transport option to untrusted networks.

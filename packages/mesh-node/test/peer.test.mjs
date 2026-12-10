@@ -203,3 +203,32 @@ test("validates resource-budget constructor options", () => {
   assert.throws(() => new MeshPeer({ id: "bad-limit", maxConnections: 0 }), /maxConnections/);
   assert.throws(() => new MeshPeer({ id: "bad-timeout", socketTimeoutMs: 0 }), /socketTimeoutMs/);
 });
+
+
+test("waits for asynchronous message handlers before acknowledging delivery", async (t) => {
+  const peers = await pair(); t.after(() => peers.close());
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let handled = false;
+  peers.bob.emitMessage = async () => {
+    await gate;
+    handled = true;
+  };
+
+  let settled = false;
+  const sending = peers.alice.send("bob", { kind: "async-handler" }).finally(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(settled, false, "sender must not receive an ack while handler work is pending");
+  release();
+  const ack = await sending;
+  assert.equal(ack.ok, true);
+  assert.equal(handled, true);
+});
+
+test("returns a negative acknowledgement when an asynchronous handler fails", async (t) => {
+  const peers = await pair(); t.after(() => peers.close());
+  peers.bob.emitMessage = async () => {
+    throw new Error("downstream unavailable");
+  };
+  await assert.rejects(peers.alice.send("bob", { kind: "handler-failure" }), /downstream unavailable/);
+});

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 const ROUTE_FIELD = "__aidcnetRoute";
 const MAX_SEEN_MESSAGES = 10_000;
 const DEFAULT_SEEN_TTL_MS = 60_000;
+const ACTIVE_ROUTERS = new WeakMap();
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -28,6 +29,9 @@ export class MeshRouter {
     if (!Number.isInteger(seenTtlMs) || seenTtlMs < 1 || seenTtlMs > 3_600_000) {
       throw new RangeError("seenTtlMs must be an integer between 1 and 3600000");
     }
+    if (typeof onDeliver !== "function" || typeof onError !== "function") {
+      throw new TypeError("onDeliver and onError must be functions");
+    }
     this.peer = peer;
     this.maxHops = maxHops;
     this.seenTtlMs = seenTtlMs;
@@ -52,20 +56,32 @@ export class MeshRouter {
 
   start() {
     if (this.handler) throw new Error("Router is already started");
+    if (ACTIVE_ROUTERS.has(this.peer)) {
+      throw new Error("A MeshRouter is already attached to this peer; stop it before starting another");
+    }
     this.previousHandler = this.peer.emitMessage;
-    this.handler = (message) => {
+    this.handler = async (message) => {
       if (typeof this.previousHandler === "function") {
-        try { this.previousHandler(message); } catch (error) { this.#report(error); }
+        try { await this.previousHandler(message); } catch (error) { this.#report(error); }
       }
-      void this.#receive(message).catch((error) => this.#report(error));
+      try {
+        await this.#receive(message);
+      } catch (error) {
+        this.#report(error);
+        throw error;
+      }
     };
+    ACTIVE_ROUTERS.set(this.peer, this);
     this.peer.emitMessage = this.handler;
     return this;
   }
 
   stop() {
     if (!this.handler) return;
-    if (this.peer.emitMessage === this.handler) this.peer.emitMessage = this.previousHandler;
+    if (ACTIVE_ROUTERS.get(this.peer) === this) {
+      if (this.peer.emitMessage === this.handler) this.peer.emitMessage = this.previousHandler;
+      ACTIVE_ROUTERS.delete(this.peer);
+    }
     this.handler = null;
     this.previousHandler = null;
   }
@@ -123,7 +139,7 @@ export class MeshRouter {
     this.seen.set(route.id, Date.now());
 
     if (route.destination === this.peer.id) {
-      this.onDeliver({
+      await this.onDeliver({
         id: route.id,
         source: route.source,
         destination: this.peer.id,
