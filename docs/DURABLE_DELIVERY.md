@@ -34,7 +34,8 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 
 ## Deliberate constraints and remaining work
 
-- The store creates an adjacent `<journal>.lock` file with exclusive-create semantics and keeps it for the lifetime of the open store. A second process opening the same path fails rather than sharing the journal. The lock is released on normal close and on startup failure.\n- A hard process crash can leave a stale lock file. Recovery is deliberately manual: verify that the recorded process is no longer running, then remove the lock file before reopening. Never remove a lock file while its owner may still be active. This is local-filesystem single-writer protection, not a distributed lock or a guarantee for arbitrary network filesystems.
+- The store creates an adjacent `<journal>.lock` file with exclusive-create semantics and keeps it for the lifetime of the open store. A second process opening the same path fails rather than sharing the journal. The lock is released on normal close and on startup failure.
+- A hard process crash can leave a stale lock file. Recovery is deliberately manual: verify that the recorded process is no longer running, then remove the lock file before reopening. Never remove a lock file while its owner may still be active. This is local-filesystem single-writer protection, not a distributed lock or a guarantee for arbitrary network filesystems.
 - No automatic retry worker, bounded attempt counter, exponential backoff, expiry, or dead-letter queue.
 - No journal compaction or rotation. The configured byte cap bounds growth but does not reclaim completed records.
 - No encryption at rest or explicit secure-file-permission policy.
@@ -43,4 +44,4 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 - No multi-host replication, consensus, or cross-system transactional guarantee.
 - Route metadata remains hop-by-hop and is not an end-to-end signed application protocol.
 
-Before production consideration, add crash-injection and filesystem-failure tests, journal compaction and size limits, secure permissions, multi-process ownership enforcement, bounded retry/dead-letter policy, and independent security review.
+Before production consideration, add crash-injection and filesystem-failure tests, journal compaction and size limits, secure journal-file permissions, stale-lock recovery policy and crash testing, bounded retry/dead-letter policy, and independent security review.
