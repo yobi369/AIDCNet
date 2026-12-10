@@ -77,6 +77,7 @@ test("enforces one active router per peer and restores the prior message handler
   };
   const first = new MeshRouter({ peer });
   const second = new MeshRouter({ peer });
+  const originalHandler = peer.emitMessage;
 
   first.start();
   assert.throws(() => second.start(), /already attached/);
@@ -84,13 +85,13 @@ test("enforces one active router per peer and restores the prior message handler
   assert.equal(messages.length, 1);
 
   first.stop();
-  assert.equal(peer.emitMessage !== null, true);
+  assert.equal(peer.emitMessage, originalHandler);
   peer.emitMessage({ from: "remote", payload: {} });
   assert.equal(messages.length, 2);
 
   second.start();
   second.stop();
-  assert.equal(peer.emitMessage !== null, true);
+  assert.equal(peer.emitMessage, originalHandler);
   peer.emitMessage({ from: "remote", payload: {} });
   assert.equal(messages.length, 3);
 });
