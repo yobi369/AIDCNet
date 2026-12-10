@@ -56,7 +56,7 @@ test("rejects a route whose next hop would revisit a peer", async (t) => {
   const errors = [];
   const bobRouter = new MeshRouter({ peer: peers.bob, routes: { charlie: "alice" }, onError: (error) => errors.push(error) }).start();
   const aliceRouter = new MeshRouter({ peer: peers.alice, routes: { charlie: "bob" } }).start();
-  await aliceRouter.send("charlie", { kind: "loop-test" });
+  await assert.rejects(aliceRouter.send("charlie", { kind: "loop-test" }), /route loop/i);
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.ok(errors.some((error) => /route loop/i.test(error.message)));
   aliceRouter.stop();
@@ -103,4 +103,47 @@ test("rejects non-function delivery and error callbacks", () => {
   const peer = { id: "test-peer", async send() {} };
   assert.throws(() => new MeshRouter({ peer, onDeliver: null }), /must be functions/);
   assert.throws(() => new MeshRouter({ peer, onError: "nope" }), /must be functions/);
+});
+
+
+test("propagates a relay's missing-route failure back to the original sender", async (t) => {
+  const peers = await makeLine(); t.after(() => peers.close());
+  const errors = [];
+  const bobRouter = new MeshRouter({ peer: peers.bob, onError: (error) => errors.push(error) }).start();
+  const aliceRouter = new MeshRouter({ peer: peers.alice, routes: { charlie: "bob" } }).start();
+
+  await assert.rejects(
+    aliceRouter.send("charlie", { kind: "must-not-be-acknowledged" }),
+    /No route configured for destination/,
+  );
+  assert.ok(errors.some((error) => /No route configured/.test(error.message)));
+  aliceRouter.stop();
+  bobRouter.stop();
+});
+
+test("waits for asynchronous destination delivery before acknowledging the route", async (t) => {
+  const peers = await makeLine(); t.after(() => peers.close());
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let delivered = false;
+  const charlieRouter = new MeshRouter({
+    peer: peers.charlie,
+    onDeliver: async () => {
+      await gate;
+      delivered = true;
+    },
+  }).start();
+  const bobRouter = new MeshRouter({ peer: peers.bob, routes: { charlie: "charlie" } }).start();
+  const aliceRouter = new MeshRouter({ peer: peers.alice, routes: { charlie: "bob" } }).start();
+
+  let settled = false;
+  const sending = aliceRouter.send("charlie", { kind: "wait-for-delivery" }).finally(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(settled, false, "origin send must remain pending until destination handler completes");
+  release();
+  await sending;
+  assert.equal(delivered, true);
+  aliceRouter.stop();
+  bobRouter.stop();
+  charlieRouter.stop();
 });
