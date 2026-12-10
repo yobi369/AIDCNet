@@ -300,6 +300,8 @@ test("retries a persisted outbound message after the destination becomes reachab
 
   await assert.rejects(alice.sendDurable("bob", { kind: "retry-me" }, { id: "retry-message-1" }));
   assert.equal(store.listPendingOutbox().length, 1);
+  assert.equal(store.listPendingOutbox()[0].attempts, 1);
+  assert.ok(store.listPendingOutbox()[0].nextAttemptAt > Date.now());
 
   const bob = new MeshPeer({ id: "bob", allowInsecure: true });
   const bobAddress = await bob.listen();
@@ -309,7 +311,7 @@ test("retries a persisted outbound message after the destination becomes reachab
   let handled = 0;
   bob.emitMessage = async () => { handled += 1; };
 
-  const results = await alice.retryPendingOutbox();
+  const results = await alice.retryPendingOutbox({ now: Date.now() + 2_000 });
   assert.deepEqual(results, [{ id: "retry-message-1", status: "delivered" }]);
   assert.equal(handled, 1);
   assert.equal(store.listPendingOutbox().length, 0);
