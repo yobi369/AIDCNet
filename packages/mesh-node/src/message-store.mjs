@@ -1,0 +1,180 @@
+import { mkdir, open } from "node:fs/promises";
+import path from "node:path";
+
+function validId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128;
+}
+
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+/**
+ * Single-process append-only journal for experimental durable delivery.
+ *
+ * Every state transition is appended and fsynced before its promise resolves.
+ * This is not a distributed database: callers must use one process per journal
+ * path and protect the containing directory as application data.
+ */
+export class FileMessageStore {
+  constructor({ filePath } = {}) {
+    if (typeof filePath !== "string" || filePath.length === 0) {
+      throw new TypeError("filePath must be a non-empty path");
+    }
+    this.filePath = path.resolve(filePath);
+    this.handle = null;
+    this.outbox = new Map();
+    this.inbox = new Map();
+    this.writeChain = Promise.resolve();
+  }
+
+  async open() {
+    if (this.handle) return this;
+    await mkdir(path.dirname(this.filePath), { recursive: true });
+    this.handle = await open(this.filePath, "a+");
+    try {
+      const data = await this.handle.readFile({ encoding: "utf8" });
+      const lastNewline = data.lastIndexOf("\n");
+      const complete = lastNewline === -1 ? "" : data.slice(0, lastNewline + 1);
+      if (complete.length !== data.length) {
+        await this.handle.truncate(Buffer.byteLength(complete, "utf8"));
+      }
+      for (const line of complete.split("\n")) {
+        if (!line) continue;
+        let event;
+        try { event = JSON.parse(line); } catch {
+          throw new Error("Message journal contains a corrupt complete record; refusing unsafe recovery");
+        }
+        this.#apply(event);
+      }
+      return this;
+    } catch (error) {
+      await this.handle.close();
+      this.handle = null;
+      throw error;
+    }
+  }
+
+  async close() {
+    await this.writeChain;
+    if (!this.handle) return;
+    const handle = this.handle;
+    this.handle = null;
+    await handle.close();
+  }
+
+  async enqueue(message) {
+    this.#assertOpen();
+    if (!message || !validId(message.id) || typeof message.destination !== "string" || !message.destination ||
+        !message.payload || typeof message.payload !== "object" || Array.isArray(message.payload)) {
+      throw new TypeError("message requires id, destination, and an object payload");
+    }
+    const record = { id: message.id, destination: message.destination, payload: cloneJson(message.payload) };
+    const existing = this.outbox.get(record.id);
+    if (existing) {
+      if (JSON.stringify(existing.message) !== JSON.stringify(record)) {
+        throw new Error("Outbox message ID already exists with different content");
+      }
+      return cloneJson(existing);
+    }
+    await this.#append({ type: "outbox-put", message: record });
+    return cloneJson(this.outbox.get(record.id));
+  }
+
+  async markOutboxDelivered(id, receipt = null) {
+    this.#assertOpen();
+    if (!validId(id)) throw new TypeError("id must be a non-empty string");
+    const current = this.outbox.get(id);
+    if (!current) throw new Error("Unknown outbox message");
+    if (current.status === "delivered") return cloneJson(current);
+    await this.#append({ type: "outbox-delivered", id, receipt: receipt === null ? null : cloneJson(receipt) });
+    return cloneJson(this.outbox.get(id));
+  }
+
+  listPendingOutbox() {
+    this.#assertOpen();
+    return [...this.outbox.values()].filter((item) => item.status === "pending").map(cloneJson);
+  }
+
+  async acceptInbox(message) {
+    this.#assertOpen();
+    if (!message || !validId(message.id) || typeof message.source !== "string" || !message.source ||
+        typeof message.destination !== "string" || !message.destination ||
+        !message.payload || typeof message.payload !== "object" || Array.isArray(message.payload)) {
+      throw new TypeError("inbox message requires id, source, destination, and an object payload");
+    }
+    const record = {
+      id: message.id,
+      source: message.source,
+      destination: message.destination,
+      payload: cloneJson(message.payload),
+    };
+    const existing = this.inbox.get(record.id);
+    if (existing) {
+      if (JSON.stringify(existing.message) !== JSON.stringify(record)) {
+        throw new Error("Inbox message ID already exists with different content");
+      }
+      return { accepted: false, duplicate: true, status: existing.status, message: cloneJson(existing.message) };
+    }
+    await this.#append({ type: "inbox-accept", message: record });
+    return { accepted: true, duplicate: false, status: "pending", message: cloneJson(record) };
+  }
+
+  async markInboxCompleted(id, result = null) {
+    this.#assertOpen();
+    if (!validId(id)) throw new TypeError("id must be a non-empty string");
+    const current = this.inbox.get(id);
+    if (!current) throw new Error("Unknown inbox message");
+    if (current.status === "completed") return cloneJson(current);
+    await this.#append({ type: "inbox-complete", id, result: result === null ? null : cloneJson(result) });
+    return cloneJson(this.inbox.get(id));
+  }
+
+  listPendingInbox() {
+    this.#assertOpen();
+    return [...this.inbox.values()].filter((item) => item.status === "pending").map(cloneJson);
+  }
+
+  #assertOpen() {
+    if (!this.handle) throw new Error("Message store is not open");
+  }
+
+  async #append(event) {
+    const operation = this.writeChain.then(async () => {
+      this.#assertOpen();
+      const line = JSON.stringify(event) + "\n";
+      await this.handle.writeFile(line);
+      await this.handle.sync();
+      this.#apply(event);
+    });
+    this.writeChain = operation.catch(() => {});
+    return operation;
+  }
+
+  #apply(event) {
+    if (!event || typeof event !== "object") throw new Error("Invalid message journal event");
+    if (event.type === "outbox-put" && event.message?.id) {
+      this.outbox.set(event.message.id, { message: event.message, status: "pending", receipt: null });
+      return;
+    }
+    if (event.type === "outbox-delivered" && event.id) {
+      const item = this.outbox.get(event.id);
+      if (!item) throw new Error("Journal marks an unknown outbox message delivered");
+      item.status = "delivered";
+      item.receipt = event.receipt ?? null;
+      return;
+    }
+    if (event.type === "inbox-accept" && event.message?.id) {
+      this.inbox.set(event.message.id, { message: event.message, status: "pending", result: null });
+      return;
+    }
+    if (event.type === "inbox-complete" && event.id) {
+      const item = this.inbox.get(event.id);
+      if (!item) throw new Error("Journal completes an unknown inbox message");
+      item.status = "completed";
+      item.result = event.result ?? null;
+      return;
+    }
+    throw new Error("Unknown or malformed message journal event");
+  }
+}
