@@ -6,8 +6,8 @@
 
 The optional store is passed to `new MeshPeer({ ..., messageStore })`:
 
-- **Outbound:** `sendDurable(to, payload, { id })` writes the outbox record before opening a connection. It marks the record delivered only after receiving a valid positive acknowledgement carrying the same message ID.
-- **Retry:** `retryPendingOutbox({ limit })` makes one attempt for each selected pending record. The caller owns scheduling, backoff, expiry, and repeated invocation.
+- **Outbound:** `sendDurable(to, payload, { id, maxAttempts, backoffMs })` writes the outbox record before opening a connection. It marks the record delivered only after receiving a valid positive acknowledgement carrying the same message ID. A failed initial send is persisted as an attempt before the error is returned.
+- **Retry:** `retryPendingOutbox({ limit, maxAttempts, backoffMs, now })` makes one attempt for each due pending record. The default is five total failed attempts and a one-second exponential-backoff base, capped at one hour. The caller owns scheduling and repeated invocation; there is no background worker.
 - **Inbound:** the peer persists the inbox record before calling `emitMessage`. It marks the inbox completed only after the handler resolves. A handler failure leaves the record pending and returns a negative acknowledgement.
 - **Duplicate suppression:** a repeated message ID with identical content is not passed to a handler again after its inbox state is completed. Reusing an ID with different content is rejected.
 - **Restart recovery:** after opening the same journal and installing `emitMessage`, call `recoverPendingInbox({ limit })` to replay pending inbox work.
@@ -19,10 +19,12 @@ The retry and recovery methods are explicit APIs. There is no background worker 
 
 The journal persists two state machines:
 
-- **Outbox:** `pending` after enqueue; `delivered` after a successful remote completion acknowledgement.
+- **Outbox:** `pending` after enqueue; each failed attempt persists its count, last error, timestamp, and next eligible retry time; `dead-letter` after the configured attempt ceiling; `delivered` after a successful remote completion acknowledgement. An operator can inspect `listDeadLetterOutbox()` and explicitly requeue an item with `redriveDeadLetterOutbox(id)`, which resets its attempt history.
 - **Inbox:** `pending` after durable acceptance; `completed` after the application handler resolves.
 
-A message ID is unique within each journal state machine. On startup, complete records are replayed. An incomplete final line is treated as a torn append and truncated; the truncation is synced before the store becomes available. A corrupt complete record fails startup closed rather than silently discarding history. Existing journals are checked against configured storage and record limits during recovery.\n\n`await store.compact()` serializes behind queued writes and atomically replaces the append history with one synced snapshot containing every current outbox and inbox entry, including delivered/completed entries and their duplicate-detection data. The temporary snapshot is written in the same directory, synced, renamed over the journal, and followed by a directory sync. The active journal handle is reopened before compaction resolves. If replacement succeeds but a later durability step fails, the store becomes write-failed and must be closed and reopened for recovery. A crash may leave an unused `.compact-*.tmp` file; it is not treated as journal data.
+A message ID is unique within each journal state machine. On startup, complete records are replayed. An incomplete final line is treated as a torn append and truncated; the truncation is synced before the store becomes available. A corrupt complete record fails startup closed rather than silently discarding history. Existing journals are checked against configured storage and record limits during recovery.
+
+`await store.compact()` serializes behind queued writes and atomically replaces the append history with one synced snapshot containing every current outbox and inbox entry, including delivered/completed entries and their duplicate-detection data. The temporary snapshot is written in the same directory, synced, renamed over the journal, and followed by a directory sync. The active journal handle is reopened before compaction resolves. If replacement succeeds but a later durability step fails, the store becomes write-failed and must be closed and reopened for recovery. A crash may leave an unused `.compact-*.tmp` file; it is not treated as journal data.
 
 ## Delivery semantics
 
@@ -36,7 +38,7 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 
 - The store creates an adjacent `<journal>.lock` file with exclusive-create semantics and keeps it for the lifetime of the open store. A second process opening the same path fails rather than sharing the journal. The lock is released on normal close and on startup failure.
 - A hard process crash can leave a stale lock file. Recovery is deliberately manual: verify that the recorded process is no longer running, then remove the lock file before reopening. Never remove a lock file while its owner may still be active. This is local-filesystem single-writer protection, not a distributed lock or a guarantee for arbitrary network filesystems.
-- No automatic retry worker, bounded attempt counter, exponential backoff, expiry, or dead-letter queue.
+- Retry attempts, exponential backoff, and a dead-letter state are persisted. There is still no automatic retry worker, expiry policy, alerting, or operator UI; callers must schedule `retryPendingOutbox()` and explicitly redrive dead-letter items after investigating the cause.
 - Compaction rewrites historical transitions into a single current-state snapshot, reducing repeated state-transition history while preserving all message IDs and payloads. It does not discard completed/delivered entries, so it cannot reclaim storage occupied by live state. If the snapshot itself exceeds `maxRecordBytes` or `maxJournalBytes`, compaction rejects without replacing the original journal. There is no retention policy or multi-generation rotation.
 - No encryption at rest or explicit secure-file-permission policy.
 - Unit coverage simulates an append I/O failure and verifies that the store refuses further writes until reopen. This is not a full disk-full or power-loss test matrix.
@@ -44,4 +46,4 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 - No multi-host replication, consensus, or cross-system transactional guarantee.
 - Route metadata remains hop-by-hop and is not an end-to-end signed application protocol.
 
-Before production consideration, add crash-injection and filesystem-failure tests, snapshot size/retention policy, secure journal-file permissions, stale-lock recovery policy and crash testing, bounded retry/dead-letter policy, and independent security review.
+Before production consideration, add crash-injection and filesystem-failure tests, snapshot size/retention policy, secure journal-file permissions, stale-lock recovery policy and crash testing, expiry/alerting for dead-letter items, and independent security review.
