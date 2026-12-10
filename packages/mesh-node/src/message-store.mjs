@@ -197,6 +197,51 @@ export class FileMessageStore {
     return cloneJson(this.outbox.get(record.id));
   }
 
+  async recordOutboxFailure(id, { error, attemptedAt = Date.now(), backoffMs = 1000, maxAttempts = 5 } = {}) {
+    this.#assertOpen();
+    if (!validId(id)) throw new TypeError("id must be a non-empty string");
+    if (typeof error !== "string" || error.length === 0) throw new TypeError("error must be a non-empty string");
+    if (!Number.isSafeInteger(attemptedAt) || attemptedAt < 0) throw new RangeError("attemptedAt must be a non-negative safe integer");
+    if (!Number.isSafeInteger(backoffMs) || backoffMs < 0 || backoffMs > 3_600_000) throw new RangeError("backoffMs must be an integer between 0 and 3600000");
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) throw new RangeError("maxAttempts must be an integer between 1 and 100");
+    const current = this.outbox.get(id);
+    if (!current) throw new Error("Unknown outbox message");
+    if (current.status !== "pending") throw new Error("Only pending outbox messages can record a failed attempt");
+    const effectiveMaxAttempts = current.maxAttempts ?? maxAttempts;
+    const effectiveBackoffMs = current.backoffMs ?? backoffMs;
+    const attempts = (current.attempts ?? 0) + 1;
+    const status = attempts >= effectiveMaxAttempts ? "dead-letter" : "pending";
+    const delay = Math.min(effectiveBackoffMs * (2 ** Math.min(attempts - 1, 20)), 3_600_000);
+    const nextAttemptAt = status === "pending" ? attemptedAt + delay : null;
+    if (nextAttemptAt !== null && !Number.isSafeInteger(nextAttemptAt)) throw new RangeError("next retry timestamp exceeds the safe integer range");
+    await this.#append({
+      type: "outbox-attempt",
+      id,
+      attempts,
+      attemptedAt,
+      error: error.slice(0, 1024),
+      maxAttempts: effectiveMaxAttempts,
+      backoffMs: effectiveBackoffMs,
+      nextAttemptAt,
+      status,
+    });
+    return cloneJson(this.outbox.get(id));
+  }
+
+  listDeadLetterOutbox() {
+    this.#assertOpen();
+    return [...this.outbox.values()].filter((item) => item.status === "dead-letter").map(cloneJson);
+  }
+
+  async redriveDeadLetterOutbox(id) {
+    this.#assertOpen();
+    if (!validId(id)) throw new TypeError("id must be a non-empty string");
+    const current = this.outbox.get(id);
+    if (!current || current.status !== "dead-letter") throw new Error("Unknown dead-letter outbox message");
+    await this.#append({ type: "outbox-redrive", id });
+    return cloneJson(this.outbox.get(id));
+  }
+
   async markOutboxDelivered(id, receipt = null) {
     this.#assertOpen();
     if (!validId(id)) throw new TypeError("id must be a non-empty string");
@@ -289,7 +334,7 @@ export class FileMessageStore {
       const outbox = new Map();
       const inbox = new Map();
       for (const item of event.outbox) {
-        if (!item?.message?.id || !validId(item.message.id) || !["pending", "delivered"].includes(item.status)) {
+        if (!item?.message?.id || !validId(item.message.id) || !["pending", "delivered", "dead-letter"].includes(item.status)) {
           throw new Error("Invalid outbox entry in message journal snapshot");
         }
         if (outbox.has(item.message.id)) throw new Error("Duplicate outbox ID in message journal snapshot");
@@ -308,7 +353,39 @@ export class FileMessageStore {
     }
     if (!event || typeof event !== "object") throw new Error("Invalid message journal event");
     if (event.type === "outbox-put" && event.message?.id) {
-      this.outbox.set(event.message.id, { message: event.message, status: "pending", receipt: null });
+      this.outbox.set(event.message.id, { message: event.message, status: "pending", receipt: null, attempts: 0, lastAttemptAt: null, lastError: null, nextAttemptAt: null });
+      return;
+    }
+    if (event.type === "outbox-attempt" && event.id) {
+      const item = this.outbox.get(event.id);
+      if (!item || item.status !== "pending" || !Number.isInteger(event.attempts) || event.attempts !== (item.attempts ?? 0) + 1 ||
+          !Number.isSafeInteger(event.attemptedAt) || typeof event.error !== "string" ||
+          !Number.isInteger(event.maxAttempts) || event.maxAttempts < 1 || event.maxAttempts > 100 ||
+          event.attempts > event.maxAttempts ||
+          !Number.isSafeInteger(event.backoffMs) || event.backoffMs < 0 || event.backoffMs > 3_600_000 ||
+          !["pending", "dead-letter"].includes(event.status) ||
+          event.status !== (event.attempts >= event.maxAttempts ? "dead-letter" : "pending") ||
+          (event.status === "pending" && !Number.isSafeInteger(event.nextAttemptAt)) ||
+          (event.status === "dead-letter" && event.nextAttemptAt !== null)) {
+        throw new Error("Journal contains an invalid outbox attempt transition");
+      }
+      item.attempts = event.attempts;
+      item.lastAttemptAt = event.attemptedAt;
+      item.lastError = event.error;
+      item.maxAttempts = event.maxAttempts;
+      item.backoffMs = event.backoffMs;
+      item.nextAttemptAt = event.nextAttemptAt ?? null;
+      item.status = event.status;
+      return;
+    }
+    if (event.type === "outbox-redrive" && event.id) {
+      const item = this.outbox.get(event.id);
+      if (!item || item.status !== "dead-letter") throw new Error("Journal redrives an unknown or non-dead-letter message");
+      item.status = "pending";
+      item.attempts = 0;
+      item.lastAttemptAt = null;
+      item.lastError = null;
+      item.nextAttemptAt = null;
       return;
     }
     if (event.type === "outbox-delivered" && event.id) {
@@ -316,6 +393,7 @@ export class FileMessageStore {
       if (!item) throw new Error("Journal marks an unknown outbox message delivered");
       item.status = "delivered";
       item.receipt = event.receipt ?? null;
+      item.nextAttemptAt = null;
       return;
     }
     if (event.type === "inbox-accept" && event.message?.id) {

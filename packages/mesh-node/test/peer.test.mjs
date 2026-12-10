@@ -300,6 +300,9 @@ test("retries a persisted outbound message after the destination becomes reachab
 
   await assert.rejects(alice.sendDurable("bob", { kind: "retry-me" }, { id: "retry-message-1" }));
   assert.equal(store.listPendingOutbox().length, 1);
+  assert.equal(store.listPendingOutbox()[0].attempts, 1);
+  assert.ok(store.listPendingOutbox()[0].nextAttemptAt > Date.now());
+  assert.deepEqual(await alice.retryPendingOutbox(), []);
 
   const bob = new MeshPeer({ id: "bob", allowInsecure: true });
   const bobAddress = await bob.listen();
@@ -309,8 +312,43 @@ test("retries a persisted outbound message after the destination becomes reachab
   let handled = 0;
   bob.emitMessage = async () => { handled += 1; };
 
-  const results = await alice.retryPendingOutbox();
+  const results = await alice.retryPendingOutbox({ now: Date.now() + 2_000 });
   assert.deepEqual(results, [{ id: "retry-message-1", status: "delivered" }]);
   assert.equal(handled, 1);
+  assert.equal(store.listPendingOutbox().length, 0);
+});
+
+
+test("dead-letters exhausted durable sends and requires explicit redrive", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "aidcnet-dead-letter-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = await new FileMessageStore({ filePath: join(dir, "alice.journal") }).open();
+  t.after(() => store.close());
+
+  const alice = new MeshPeer({ id: "alice", allowInsecure: true, messageStore: store });
+  await alice.listen();
+  t.after(() => alice.close());
+  alice.registerPeer("bob", { host: "127.0.0.1", port: 1, secret: sharedSecret });
+
+  await assert.rejects(
+    alice.sendDurable("bob", { kind: "dead-letter-test" }, { id: "dead-letter-1", maxAttempts: 1 }),
+  );
+  assert.equal(store.listPendingOutbox().length, 0);
+  assert.equal(store.listDeadLetterOutbox()[0].attempts, 1);
+
+  const bob = new MeshPeer({ id: "bob", allowInsecure: true });
+  const bobAddress = await bob.listen();
+  t.after(() => bob.close());
+  bob.registerPeer("alice", { host: "127.0.0.1", port: alice.address.port, secret: sharedSecret });
+  alice.registerPeer("bob", { ...bobAddress, secret: sharedSecret });
+
+  assert.deepEqual(await alice.retryPendingOutbox(), []);
+  await store.redriveDeadLetterOutbox("dead-letter-1");
+  let handled = 0;
+  bob.emitMessage = async () => { handled += 1; };
+  const results = await alice.retryPendingOutbox();
+  assert.deepEqual(results, [{ id: "dead-letter-1", status: "delivered" }]);
+  assert.equal(handled, 1);
+  assert.equal(store.listDeadLetterOutbox().length, 0);
   assert.equal(store.listPendingOutbox().length, 0);
 });
