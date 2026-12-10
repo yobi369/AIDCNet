@@ -124,7 +124,10 @@ export class MeshPeer {
     if (!isPlainObject(payload)) throw new TypeError("Payload must be a JSON object");
     if (typeof id !== "string" || id.length < 1 || id.length > 128) throw new TypeError("Message id must be a non-empty string of at most 128 characters");
     if (!this.tlsOptions && !this.allowInsecure) throw new Error("TLS is required unless allowInsecure is explicitly enabled");
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) throw new RangeError("maxAttempts must be an integer between 1 and 100");
+    if (!Number.isSafeInteger(backoffMs) || backoffMs < 0 || backoffMs > 3_600_000) throw new RangeError("backoffMs must be an integer between 0 and 3600000");
     const queued = await this.messageStore.enqueue({ id, destination: to, payload });
+    if (queued.status === "delivered") return queued.receipt;
     if (queued.status === "dead-letter") throw new Error("Outbox message is dead-lettered; explicitly redrive it before sending");
     if (queued.nextAttemptAt && queued.nextAttemptAt > Date.now()) throw new Error("Outbox message is waiting for its retry backoff window");
     let receipt;
@@ -157,11 +160,10 @@ export class MeshPeer {
     if (!Number.isSafeInteger(backoffMs) || backoffMs < 0 || backoffMs > 3_600_000) throw new RangeError("backoffMs must be an integer between 0 and 3600000");
     if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("now must be a non-negative safe integer");
     const results = [];
-    for (const item of this.messageStore.listPendingOutbox().slice(0, limit)) {
-      if (item.nextAttemptAt && item.nextAttemptAt > now) {
-        results.push({ id: item.message.id, status: "deferred", nextAttemptAt: item.nextAttemptAt });
-        continue;
-      }
+    const dueItems = this.messageStore.listPendingOutbox()
+      .filter((item) => !item.nextAttemptAt || item.nextAttemptAt <= now)
+      .slice(0, limit);
+    for (const item of dueItems) {
       let receipt;
       try {
         receipt = await this.send(item.message.destination, item.message.payload, { id: item.message.id });
