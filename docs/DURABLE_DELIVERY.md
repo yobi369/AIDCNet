@@ -34,7 +34,7 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 
 ## Deliberate constraints and remaining work
 
-- One process must own a journal path. There is no inter-process lock or distributed coordination.
+- The store creates an adjacent `<journal>.lock` file with exclusive-create semantics and keeps it for the lifetime of the open store. A second process opening the same path fails rather than sharing the journal. The lock is released on normal close and on startup failure.\n- A hard process crash can leave a stale lock file. Recovery is deliberately manual: verify that the recorded process is no longer running, then remove the lock file before reopening. Never remove a lock file while its owner may still be active. This is local-filesystem single-writer protection, not a distributed lock or a guarantee for arbitrary network filesystems.
 - No automatic retry worker, bounded attempt counter, exponential backoff, expiry, or dead-letter queue.
 - No journal compaction or rotation. The configured byte cap bounds growth but does not reclaim completed records.
 - No encryption at rest or explicit secure-file-permission policy.
