@@ -286,3 +286,31 @@ test("recovers pending inbox work after reopening the message journal", async (t
   assert.equal(recovered, 1);
   assert.equal(store.listPendingInbox().length, 0);
 });
+
+
+test("retries a persisted outbound message after the destination becomes reachable", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "aidcnet-outbox-retry-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = await new FileMessageStore({ filePath: join(dir, "alice.journal") }).open();
+  t.after(() => store.close());
+  const alice = new MeshPeer({ id: "alice", allowInsecure: true, messageStore: store });
+  await alice.listen();
+  t.after(() => alice.close());
+  alice.registerPeer("bob", { host: "127.0.0.1", port: 1, secret: sharedSecret });
+
+  await assert.rejects(alice.sendDurable("bob", { kind: "retry-me" }, { id: "retry-message-1" }));
+  assert.equal(store.listPendingOutbox().length, 1);
+
+  const bob = new MeshPeer({ id: "bob", allowInsecure: true });
+  const bobAddress = await bob.listen();
+  t.after(() => bob.close());
+  bob.registerPeer("alice", { host: "127.0.0.1", port: alice.address.port, secret: sharedSecret });
+  alice.registerPeer("bob", { ...bobAddress, secret: sharedSecret });
+  let handled = 0;
+  bob.emitMessage = async () => { handled += 1; };
+
+  const results = await alice.retryPendingOutbox();
+  assert.deepEqual(results, [{ id: "retry-message-1", status: "delivered" }]);
+  assert.equal(handled, 1);
+  assert.equal(store.listPendingOutbox().length, 0);
+});
