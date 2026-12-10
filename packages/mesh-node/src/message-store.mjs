@@ -156,7 +156,7 @@ export class FileMessageStore {
         await rename(tempPath, this.filePath);
         replaced = true;
         this.handle = await open(this.filePath, "a+", 0o600);
-            await this.handle.chmod(0o600);
+        await this.handle.chmod(0o600);
         this.journalBytes = bytes;
         const directoryHandle = await open(path.dirname(this.filePath), "r");
         try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
