@@ -72,3 +72,61 @@ test("requires an open store and validates message shape", async (t) => {
   await assert.rejects(store.enqueue({ id: "", destination: "b", payload: {} }), /requires id/);
   await store.close();
 });
+
+
+test("contains a failed append and requires reopen before further writes", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({ filePath }).open();
+  const realHandle = store.handle;
+  store.handle = {
+    writeFile: async () => { throw new Error("simulated ENOSPC"); },
+    sync: () => realHandle.sync(),
+    close: () => realHandle.close(),
+  };
+
+  await assert.rejects(
+    store.enqueue({ id: "failed-write", destination: "b", payload: { ok: true } }),
+    /simulated ENOSPC/,
+  );
+  await assert.rejects(
+    store.enqueue({ id: "must-not-append", destination: "b", payload: { ok: true } }),
+    /write-failed; close and reopen/,
+  );
+  await store.close();
+
+  const recovered = await new FileMessageStore({ filePath }).open();
+  assert.equal(recovered.listPendingOutbox().length, 0);
+  await recovered.close();
+});
+
+test("enforces per-record and total journal byte limits", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({
+    filePath,
+    maxJournalBytes: 96,
+    maxRecordBytes: 80,
+  }).open();
+
+  await assert.rejects(
+    store.enqueue({ id: "oversized-record", destination: "peer-b", payload: { value: "x".repeat(100) } }),
+    /maxRecordBytes/,
+  );
+  await assert.rejects(
+    store.enqueue({ id: "journal-cap", destination: "b", payload: { ok: true } }),
+    /maxRecordBytes|maxJournalBytes/,
+  );
+  assert.equal(store.listPendingOutbox().length, 0);
+  await store.close();
+});
+
+test("rejects a journal that already exceeds the configured size limit", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({ filePath }).open();
+  await store.enqueue({ id: "existing", destination: "b", payload: { ok: true } });
+  await store.close();
+
+  await assert.rejects(
+    new FileMessageStore({ filePath, maxJournalBytes: 1 }).open(),
+    /exceeds maxJournalBytes/,
+  );
+});
