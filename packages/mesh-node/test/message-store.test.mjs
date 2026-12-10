@@ -1,0 +1,74 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { FileMessageStore } from "../src/message-store.mjs";
+
+async function fixture(t) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "aidcnet-store-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return { directory, filePath: path.join(directory, "messages.journal") };
+}
+
+test("persists outbox and inbox state across close and reopen", async (t) => {
+  const { filePath } = await fixture(t);
+  let store = await new FileMessageStore({ filePath }).open();
+  await store.enqueue({ id: "out-1", destination: "peer-b", payload: { value: 7 } });
+  await store.acceptInbox({ id: "in-1", source: "peer-a", destination: "peer-b", payload: { value: 9 } });
+  await store.markInboxCompleted("in-1", { stored: true });
+  await store.close();
+
+  store = await new FileMessageStore({ filePath }).open();
+  assert.equal(store.listPendingOutbox().length, 1);
+  assert.equal(store.listPendingOutbox()[0].message.payload.value, 7);
+  assert.equal(store.listPendingInbox().length, 0);
+  await store.markOutboxDelivered("out-1", { acknowledged: true });
+  await store.close();
+
+  store = await new FileMessageStore({ filePath }).open();
+  assert.equal(store.listPendingOutbox().length, 0);
+  await store.close();
+});
+
+test("deduplicates repeated inbox IDs and rejects conflicting content", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({ filePath }).open();
+  const message = { id: "same-id", source: "a", destination: "b", payload: { n: 1 } };
+  assert.equal((await store.acceptInbox(message)).accepted, true);
+  const duplicate = await store.acceptInbox(message);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.status, "pending");
+  await assert.rejects(
+    store.acceptInbox({ ...message, payload: { n: 2 } }),
+    /different content/,
+  );
+  await store.close();
+});
+
+test("truncates a torn final journal record and preserves prior committed state", async (t) => {
+  const { filePath } = await fixture(t);
+  let store = await new FileMessageStore({ filePath }).open();
+  await store.enqueue({ id: "durable-before-crash", destination: "b", payload: { ok: true } });
+  await store.close();
+  await writeFile(filePath, (await readFile(filePath, "utf8")) + '{"type":"outbox-put","message":');
+  store = await new FileMessageStore({ filePath }).open();
+  assert.equal(store.listPendingOutbox().length, 1);
+  assert.equal(store.listPendingOutbox()[0].message.id, "durable-before-crash");
+  await store.close();
+});
+
+test("fails closed on a corrupt complete journal record", async (t) => {
+  const { filePath } = await fixture(t);
+  await writeFile(filePath, '{"type":"unknown"}\n');
+  await assert.rejects(new FileMessageStore({ filePath }).open(), /Unknown or malformed/);
+});
+
+test("requires an open store and validates message shape", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = new FileMessageStore({ filePath });
+  assert.throws(() => store.listPendingOutbox(), /not open/);
+  await store.open();
+  await assert.rejects(store.enqueue({ id: "", destination: "b", payload: {} }), /requires id/);
+  await store.close();
+});
