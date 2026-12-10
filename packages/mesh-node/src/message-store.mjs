@@ -140,6 +140,7 @@ export class FileMessageStore {
 
       const tempPath = `${this.filePath}.compact-${randomUUID()}.tmp`;
       let tempHandle;
+      let replaced = false;
       const oldHandle = this.handle;
       try {
         tempHandle = await open(tempPath, "wx", 0o600);
@@ -147,15 +148,17 @@ export class FileMessageStore {
         await tempHandle.sync();
         await tempHandle.close();
         tempHandle = null;
-        await oldHandle.close();
         this.handle = null;
+        await oldHandle.close();
         await rename(tempPath, this.filePath);
+        replaced = true;
         this.handle = await open(this.filePath, "a+");
         this.journalBytes = bytes;
         const directoryHandle = await open(path.dirname(this.filePath), "r");
         try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
         return { journalBytes: bytes, outboxEntries: this.outbox.size, inboxEntries: this.inbox.size };
       } catch (error) {
+        if (replaced) this.writeFailed = true;
         if (tempHandle) await tempHandle.close().catch(() => {});
         await unlink(tempPath).catch(() => {});
         if (!this.handle) {
