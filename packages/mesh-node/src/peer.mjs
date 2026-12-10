@@ -134,7 +134,7 @@ export class MeshPeer {
     this.activeSockets.add(socket);
     socket.once("close", () => this.activeSockets.delete(socket));
     socket.setTimeout(this.socketTimeoutMs, () => socket.destroy()); let buffer = Buffer.alloc(0); let handled = false;
-    socket.on("data", (chunk) => {
+    socket.on("data", async (chunk) => {
       if (handled) return socket.destroy(); buffer = Buffer.concat([buffer, chunk]);
       if (buffer.length > MAX_FRAME_BYTES + 4) return this.#replyError(socket, "Frame too large");
       if (buffer.length < 4) return;
@@ -142,8 +142,8 @@ export class MeshPeer {
       if (buffer.length < length + 4) return; if (buffer.length !== length + 4) return this.#replyError(socket, "Unexpected trailing data");
       handled = true;
       try { const envelope = JSON.parse(buffer.subarray(4).toString("utf8")); const message = this.#acceptEnvelope(envelope, certificatePeerId);
-        if (typeof this.emitMessage === "function") this.emitMessage(message);
-        sendFrame(socket, { ok: true, id: message.id, receivedAt: Date.now() });
+        if (typeof this.emitMessage === "function") await this.emitMessage(message);
+        if (!socket.destroyed) sendFrame(socket, { ok: true, id: message.id, receivedAt: Date.now() });
       } catch (error) { this.#replyError(socket, error instanceof Error ? error.message : "Invalid message"); }
     });
     socket.on("error", () => {});
