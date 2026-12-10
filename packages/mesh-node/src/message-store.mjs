@@ -207,16 +207,22 @@ export class FileMessageStore {
     const current = this.outbox.get(id);
     if (!current) throw new Error("Unknown outbox message");
     if (current.status !== "pending") throw new Error("Only pending outbox messages can record a failed attempt");
+    const effectiveMaxAttempts = current.maxAttempts ?? maxAttempts;
+    const effectiveBackoffMs = current.backoffMs ?? backoffMs;
     const attempts = (current.attempts ?? 0) + 1;
-    const status = attempts >= maxAttempts ? "dead-letter" : "pending";
-    const delay = Math.min(backoffMs * (2 ** Math.min(attempts - 1, 20)), 3_600_000);
+    const status = attempts >= effectiveMaxAttempts ? "dead-letter" : "pending";
+    const delay = Math.min(effectiveBackoffMs * (2 ** Math.min(attempts - 1, 20)), 3_600_000);
+    const nextAttemptAt = status === "pending" ? attemptedAt + delay : null;
+    if (nextAttemptAt !== null && !Number.isSafeInteger(nextAttemptAt)) throw new RangeError("next retry timestamp exceeds the safe integer range");
     await this.#append({
       type: "outbox-attempt",
       id,
       attempts,
       attemptedAt,
       error: error.slice(0, 1024),
-      nextAttemptAt: status === "pending" ? attemptedAt + delay : null,
+      maxAttempts: effectiveMaxAttempts,
+      backoffMs: effectiveBackoffMs,
+      nextAttemptAt,
       status,
     });
     return cloneJson(this.outbox.get(id));
@@ -354,12 +360,16 @@ export class FileMessageStore {
       const item = this.outbox.get(event.id);
       if (!item || item.status !== "pending" || !Number.isInteger(event.attempts) || event.attempts !== (item.attempts ?? 0) + 1 ||
           !Number.isSafeInteger(event.attemptedAt) || typeof event.error !== "string" ||
+          !Number.isInteger(event.maxAttempts) || event.maxAttempts < 1 || event.maxAttempts > 100 ||
+          !Number.isSafeInteger(event.backoffMs) || event.backoffMs < 0 || event.backoffMs > 3_600_000 ||
           !["pending", "dead-letter"].includes(event.status)) {
         throw new Error("Journal contains an invalid outbox attempt transition");
       }
       item.attempts = event.attempts;
       item.lastAttemptAt = event.attemptedAt;
       item.lastError = event.error;
+      item.maxAttempts = event.maxAttempts;
+      item.backoffMs = event.backoffMs;
       item.nextAttemptAt = event.nextAttemptAt ?? null;
       item.status = event.status;
       return;
