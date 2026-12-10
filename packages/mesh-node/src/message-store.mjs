@@ -14,8 +14,8 @@ function cloneJson(value) {
  * Single-process append-only journal for experimental durable delivery.
  *
  * Every state transition is appended and fsynced before its promise resolves.
- * This is not a distributed database: callers must use one process per journal
- * path and protect the containing directory as application data.
+ * An exclusive adjacent lock file prevents concurrent local writers. This is
+ * not a distributed lock; stale locks after a hard crash require manual review.
  */
 export class FileMessageStore {
   constructor({ filePath, maxJournalBytes = 64 * 1024 * 1024, maxRecordBytes = 1024 * 1024 } = {}) {
