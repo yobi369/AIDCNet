@@ -103,19 +103,20 @@ test("enforces per-record and total journal byte limits", async (t) => {
   const { filePath } = await fixture(t);
   const store = await new FileMessageStore({
     filePath,
-    maxJournalBytes: 96,
-    maxRecordBytes: 80,
+    maxJournalBytes: 160,
+    maxRecordBytes: 160,
   }).open();
 
   await assert.rejects(
     store.enqueue({ id: "oversized-record", destination: "peer-b", payload: { value: "x".repeat(100) } }),
     /maxRecordBytes/,
   );
+  await store.enqueue({ id: "first", destination: "b", payload: { ok: true } });
   await assert.rejects(
-    store.enqueue({ id: "journal-cap", destination: "b", payload: { ok: true } }),
-    /maxRecordBytes|maxJournalBytes/,
+    store.enqueue({ id: "second", destination: "b", payload: { ok: true } }),
+    /maxJournalBytes/,
   );
-  assert.equal(store.listPendingOutbox().length, 0);
+  assert.equal(store.listPendingOutbox().length, 1);
   await store.close();
 });
 
