@@ -40,7 +40,7 @@ The receiver checks, in order:
 4. Timestamp is within the configured freshness window (30 seconds by default).
 5. HMAC is valid and compared using a timing-safe byte comparison.
 6. Nonce has not been seen recently for that sender and the sender's replay cache is below its bound.
-7. Only then is the message passed to the optional in-process message callback and a transport acknowledgement sent.
+7. Only then is the message passed to the optional in-process message callback. The receiver awaits its returned promise, if any, before sending a positive transport acknowledgement. A rejected callback produces a negative response.
 
 The acknowledgement means the receiver accepted the envelope and invoked the synchronous callback if present. It does **not** mean a downstream job completed, data was persisted, or a business action committed.
 
