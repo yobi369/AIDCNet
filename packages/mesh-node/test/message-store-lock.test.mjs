@@ -27,7 +27,7 @@ test("enforces one active writer for a journal path and releases ownership on cl
 
 test("releases journal ownership when startup recovery fails", async (t) => {
   const { filePath } = await fixture(t);
-  await writeFile(filePath, '{"type":"unknown"}\\n');
+  await writeFile(filePath, '{"type":"unknown"}\n');
   await assert.rejects(new FileMessageStore({ filePath }).open(), /Unknown or malformed/);
 
   await writeFile(filePath, "");
