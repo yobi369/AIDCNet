@@ -206,10 +206,12 @@ test("persists bounded retry attempts, dead-letters, and supports explicit redri
   const second = await store.recordOutboxFailure("will-dead-letter", {
     error: "still offline",
     attemptedAt: 10_500,
-    backoffMs: 500,
-    maxAttempts: 2,
+    backoffMs: 1,
+    maxAttempts: 99,
   });
   assert.equal(second.status, "dead-letter");
+  assert.equal(second.maxAttempts, 2);
+  assert.equal(second.backoffMs, 500);
   assert.equal(second.attempts, 2);
   assert.equal(second.nextAttemptAt, null);
   assert.equal(store.listPendingOutbox().length, 0);
