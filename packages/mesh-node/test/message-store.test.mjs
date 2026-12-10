@@ -127,7 +127,7 @@ test("rejects a journal that already exceeds the configured size limit", async (
   await store.close();
 
   await assert.rejects(
-    new FileMessageStore({ filePath, maxJournalBytes: 1 }).open(),
+    new FileMessageStore({ filePath, maxJournalBytes: 1, maxRecordBytes: 1 }).open(),
     /exceeds maxJournalBytes/,
   );
 });
