@@ -71,6 +71,8 @@ export class FileMessageStore {
         await this.handle.sync();
       }
       this.writeFailed = false;
+      this.outbox.clear();
+      this.inbox.clear();
       for (const line of complete.split("\n")) {
         if (!line) continue;
         if (Buffer.byteLength(line, "utf8") > this.maxRecordBytes) throw new RangeError("Existing message journal record exceeds maxRecordBytes");
