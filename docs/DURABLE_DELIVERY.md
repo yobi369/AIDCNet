@@ -47,4 +47,4 @@ If the receiver completes work but the acknowledgement is lost, the sender may r
 - No multi-host replication, consensus, or cross-system transactional guarantee.
 - Route metadata remains hop-by-hop and is not an end-to-end signed application protocol.
 
-Before production consideration, add crash-injection and filesystem-failure tests, snapshot size/retention policy, secure journal-file permissions, stale-lock recovery policy and crash testing, expiry/alerting for dead-letter items, and independent security review.
+Before production consideration, add crash-injection and filesystem-failure tests, snapshot size/retention policy, stale-lock recovery policy and crash testing, expiry/alerting for dead-letter items, and independent security review.
