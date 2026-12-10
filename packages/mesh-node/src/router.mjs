@@ -60,11 +60,16 @@ export class MeshRouter {
       throw new Error("A MeshRouter is already attached to this peer; stop it before starting another");
     }
     this.previousHandler = this.peer.emitMessage;
-    this.handler = (message) => {
+    this.handler = async (message) => {
       if (typeof this.previousHandler === "function") {
-        try { this.previousHandler(message); } catch (error) { this.#report(error); }
+        try { await this.previousHandler(message); } catch (error) { this.#report(error); }
       }
-      void this.#receive(message).catch((error) => this.#report(error));
+      try {
+        await this.#receive(message);
+      } catch (error) {
+        this.#report(error);
+        throw error;
+      }
     };
     ACTIVE_ROUTERS.set(this.peer, this);
     this.peer.emitMessage = this.handler;
@@ -134,7 +139,7 @@ export class MeshRouter {
     this.seen.set(route.id, Date.now());
 
     if (route.destination === this.peer.id) {
-      this.onDeliver({
+      await this.onDeliver({
         id: route.id,
         source: route.source,
         destination: this.peer.id,
