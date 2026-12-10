@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { MeshPeer } from "../src/peer.mjs";
+import { FileMessageStore } from "../src/message-store.mjs";
 
 const sharedSecret = "local-development-secret-at-least-32-bytes";
 function makeTlsMaterial() {
@@ -231,4 +232,57 @@ test("returns a negative acknowledgement when an asynchronous handler fails", as
     throw new Error("downstream unavailable");
   };
   await assert.rejects(peers.alice.send("bob", { kind: "handler-failure" }), /downstream unavailable/);
+});
+
+
+test("durable send persists before transport and receiver deduplicates completed inbox IDs", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "aidcnet-durable-peer-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const aliceStore = await new FileMessageStore({ filePath: join(dir, "alice.journal") }).open();
+  const bobStore = await new FileMessageStore({ filePath: join(dir, "bob.journal") }).open();
+  t.after(async () => { await Promise.all([aliceStore.close(), bobStore.close()]); });
+
+  const alice = new MeshPeer({ id: "alice", allowInsecure: true, messageStore: aliceStore });
+  const bob = new MeshPeer({ id: "bob", allowInsecure: true, messageStore: bobStore });
+  const aliceAddress = await alice.listen();
+  const bobAddress = await bob.listen();
+  alice.registerPeer("bob", { ...bobAddress, secret: sharedSecret });
+  bob.registerPeer("alice", { ...aliceAddress, secret: sharedSecret });
+  t.after(() => Promise.all([alice.close(), bob.close()]));
+
+  let handled = 0;
+  bob.emitMessage = async () => { handled += 1; };
+  const payload = { kind: "durable-test", sequence: 4 };
+  const receipt = await alice.sendDurable("bob", payload, { id: "durable-message-1" });
+  assert.equal(receipt.ok, true);
+  assert.equal(aliceStore.listPendingOutbox().length, 0);
+  assert.equal(bobStore.listPendingInbox().length, 0);
+  assert.equal(handled, 1);
+
+  const duplicateReceipt = await alice.send("bob", payload, { id: "durable-message-1" });
+  assert.equal(duplicateReceipt.ok, true);
+  assert.equal(handled, 1, "a completed durable inbox message must not invoke the handler twice");
+});
+
+test("recovers pending inbox work after reopening the message journal", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "aidcnet-inbox-recovery-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "bob.journal");
+  let store = await new FileMessageStore({ filePath }).open();
+  await store.acceptInbox({ id: "recover-me", source: "alice", destination: "bob", payload: { kind: "recover" } });
+  await store.close();
+
+  store = await new FileMessageStore({ filePath }).open();
+  t.after(() => store.close());
+  const bob = new MeshPeer({ id: "bob", allowInsecure: true, messageStore: store });
+  let recovered = 0;
+  bob.emitMessage = async (message) => {
+    assert.equal(message.id, "recover-me");
+    assert.deepEqual(message.payload, { kind: "recover" });
+    recovered += 1;
+  };
+  const results = await bob.recoverPendingInbox();
+  assert.deepEqual(results, [{ id: "recover-me", status: "completed" }]);
+  assert.equal(recovered, 1);
+  assert.equal(store.listPendingInbox().length, 0);
 });
