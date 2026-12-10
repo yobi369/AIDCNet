@@ -83,4 +83,4 @@ const router = new MeshRouter({
 
 Register the next-hop peer (here, `node-b`) on the underlying transport before sending. Configure each forwarding peer's own route to the final destination. Call `router.stop()` when shutting down the routing overlay.
 
-The sender's `send()` result confirms acceptance by the first hop only; it is not proof of final delivery. Route metadata is not end-to-end signed, routes are static, and deduplication resets on process restart. See [multi-hop routing notes](../../docs/multi-hop-routing.md). This feature is experimental and not production-ready.
+The sender's `send()` result waits for the downstream router handlers and final `onDeliver` callback to complete across the configured route. This is an in-process completion acknowledgement only, not durable delivery: crashes, lost connections after side effects, or non-idempotent handlers can still produce loss or duplicate effects. Route metadata is not end-to-end signed, routes are static, and deduplication resets on process restart. See [multi-hop routing notes](../../docs/multi-hop-routing.md). This feature is experimental and not production-ready.
