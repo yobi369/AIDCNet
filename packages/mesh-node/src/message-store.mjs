@@ -28,6 +28,7 @@ export class FileMessageStore {
     this.lockPath = `${this.filePath}.lock`;
     this.lockToken = randomUUID();
     this.lockHandle = null;
+    this.lockReady = false;
     this.maxJournalBytes = maxJournalBytes;
     this.maxRecordBytes = maxRecordBytes;
     this.journalBytes = 0;
@@ -58,6 +59,7 @@ export class FileMessageStore {
         acquiredAt: new Date().toISOString(),
       }) + "\n");
       await this.lockHandle.sync();
+      this.lockReady = true;
       this.handle = await open(this.filePath, "a+");
       const data = await this.handle.readFile({ encoding: "utf8" });
       const lastNewline = data.lastIndexOf("\n");
@@ -106,6 +108,13 @@ export class FileMessageStore {
     const handle = this.lockHandle;
     this.lockHandle = null;
     await handle.close();
+    if (!this.lockReady) {
+      try { await unlink(this.lockPath); } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      return;
+    }
+    this.lockReady = false;
     try {
       const lock = JSON.parse(await readFile(this.lockPath, "utf8"));
       if (lock.token === this.lockToken) await unlink(this.lockPath);
