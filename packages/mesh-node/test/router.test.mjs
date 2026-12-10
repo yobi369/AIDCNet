@@ -71,7 +71,7 @@ test("validates route configuration and message bodies", async (t) => {
   await assert.rejects(router.send("charlie", { kind: "unroutable" }), /No route configured/);
 });
 
-test("enforces one active router per peer and restores the prior message handler", () => {
+test("enforces one active router per peer and restores the prior message handler", async () => {
   const messages = [];
   const peer = {
     id: "test-peer",
@@ -84,18 +84,18 @@ test("enforces one active router per peer and restores the prior message handler
 
   first.start();
   assert.throws(() => second.start(), /already attached/);
-  peer.emitMessage({ from: "remote", payload: {} });
+  await peer.emitMessage(null);
   assert.equal(messages.length, 1);
 
   first.stop();
   assert.equal(peer.emitMessage, originalHandler);
-  peer.emitMessage({ from: "remote", payload: {} });
+  await peer.emitMessage(null);
   assert.equal(messages.length, 2);
 
   second.start();
   second.stop();
   assert.equal(peer.emitMessage, originalHandler);
-  peer.emitMessage({ from: "remote", payload: {} });
+  await peer.emitMessage(null);
   assert.equal(messages.length, 3);
 });
 
