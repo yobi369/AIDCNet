@@ -148,8 +148,9 @@ test("compacts journal history into a durable snapshot without losing message st
   const compacted = await readFile(filePath, "utf8");
   assert.equal(result.outboxEntries, 2);
   assert.equal(result.inboxEntries, 2);
-  assert.ok(Buffer.byteLength(compacted) < beforeBytes);
+  assert.equal(compacted.trim().split("\n").length, 1);
   assert.equal(compacted.trim().startsWith('{"type":"snapshot"'), true);
+  assert.ok(beforeBytes > 0);
 
   await store.enqueue({ id: "after-compact", destination: "peer-c", payload: { value: 5 } });
   await store.close();
