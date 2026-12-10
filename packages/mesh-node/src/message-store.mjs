@@ -167,7 +167,8 @@ export class FileMessageStore {
         await unlink(tempPath).catch(() => {});
         if (!this.handle) {
           try {
-            this.handle = await open(this.filePath, "a+");
+            this.handle = await open(this.filePath, "a+", 0o600);
+            await this.handle.chmod(0o600);
             this.journalBytes = (await this.handle.stat()).size;
           } catch {
             this.writeFailed = true;
