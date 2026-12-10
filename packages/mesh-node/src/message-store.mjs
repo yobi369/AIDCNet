@@ -43,6 +43,7 @@ export class FileMessageStore {
       const lastNewline = data.lastIndexOf("\n");
       const complete = lastNewline === -1 ? "" : data.slice(0, lastNewline + 1);
       this.journalBytes = Buffer.byteLength(complete, "utf8");
+      if (this.journalBytes > this.maxJournalBytes) throw new RangeError("Existing message journal exceeds maxJournalBytes");
       if (complete.length !== data.length) {
         await this.handle.truncate(this.journalBytes);
         await this.handle.sync();
@@ -50,6 +51,7 @@ export class FileMessageStore {
       this.writeFailed = false;
       for (const line of complete.split("\n")) {
         if (!line) continue;
+        if (Buffer.byteLength(line, "utf8") > this.maxRecordBytes) throw new RangeError("Existing message journal record exceeds maxRecordBytes");
         let event;
         try { event = JSON.parse(line); } catch {
           throw new Error("Message journal contains a corrupt complete record; refusing unsafe recovery");
