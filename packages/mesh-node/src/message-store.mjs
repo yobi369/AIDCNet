@@ -1,4 +1,5 @@
-import { mkdir, open } from "node:fs/promises";
+import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 function validId(id) {
@@ -13,8 +14,8 @@ function cloneJson(value) {
  * Single-process append-only journal for experimental durable delivery.
  *
  * Every state transition is appended and fsynced before its promise resolves.
- * This is not a distributed database: callers must use one process per journal
- * path and protect the containing directory as application data.
+ * An exclusive adjacent lock file prevents concurrent local writers. This is
+ * not a distributed lock; stale locks after a hard crash require manual review.
  */
 export class FileMessageStore {
   constructor({ filePath, maxJournalBytes = 64 * 1024 * 1024, maxRecordBytes = 1024 * 1024 } = {}) {
@@ -24,6 +25,10 @@ export class FileMessageStore {
     if (!Number.isSafeInteger(maxJournalBytes) || maxJournalBytes < 1) throw new RangeError("maxJournalBytes must be a positive safe integer");
     if (!Number.isSafeInteger(maxRecordBytes) || maxRecordBytes < 1 || maxRecordBytes > maxJournalBytes) throw new RangeError("maxRecordBytes must be a positive safe integer no larger than maxJournalBytes");
     this.filePath = path.resolve(filePath);
+    this.lockPath = `${this.filePath}.lock`;
+    this.lockToken = randomUUID();
+    this.lockHandle = null;
+    this.lockReady = false;
     this.maxJournalBytes = maxJournalBytes;
     this.maxRecordBytes = maxRecordBytes;
     this.journalBytes = 0;
@@ -37,8 +42,25 @@ export class FileMessageStore {
   async open() {
     if (this.handle) return this;
     await mkdir(path.dirname(this.filePath), { recursive: true });
-    this.handle = await open(this.filePath, "a+");
+
     try {
+      this.lockHandle = await open(this.lockPath, "wx", 0o600);
+    } catch (error) {
+      if (error?.code === "EEXIST") {
+        throw new Error(`Message journal is already locked: ${this.lockPath}`, { cause: error });
+      }
+      throw error;
+    }
+
+    try {
+      await this.lockHandle.writeFile(JSON.stringify({
+        pid: process.pid,
+        token: this.lockToken,
+        acquiredAt: new Date().toISOString(),
+      }) + "\n");
+      await this.lockHandle.sync();
+      this.lockReady = true;
+      this.handle = await open(this.filePath, "a+");
       const data = await this.handle.readFile({ encoding: "utf8" });
       const lastNewline = data.lastIndexOf("\n");
       const complete = lastNewline === -1 ? "" : data.slice(0, lastNewline + 1);
@@ -60,8 +82,11 @@ export class FileMessageStore {
       }
       return this;
     } catch (error) {
-      await this.handle.close();
-      this.handle = null;
+      if (this.handle) {
+        await this.handle.close();
+        this.handle = null;
+      }
+      await this.#releaseLock();
       throw error;
     }
   }
@@ -71,7 +96,31 @@ export class FileMessageStore {
     if (!this.handle) return;
     const handle = this.handle;
     this.handle = null;
+    try {
+      await handle.close();
+    } finally {
+      await this.#releaseLock();
+    }
+  }
+
+  async #releaseLock() {
+    if (!this.lockHandle) return;
+    const handle = this.lockHandle;
+    this.lockHandle = null;
     await handle.close();
+    if (!this.lockReady) {
+      try { await unlink(this.lockPath); } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      return;
+    }
+    this.lockReady = false;
+    try {
+      const lock = JSON.parse(await readFile(this.lockPath, "utf8"));
+      if (lock.token === this.lockToken) await unlink(this.lockPath);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
   }
 
   async enqueue(message) {
