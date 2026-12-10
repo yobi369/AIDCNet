@@ -280,3 +280,45 @@ test("recovers committed messages after an abrupt child-process exit", async (t)
   );
   await recovered.close();
 });
+
+
+test("recovers a compacted snapshot after abrupt process termination", async (t) => {
+  const { filePath } = await fixture(t);
+  const moduleUrl = new URL("../src/message-store.mjs", import.meta.url).href;
+  const script = [
+    `import { FileMessageStore } from ${JSON.stringify(moduleUrl)};`,
+    `const store = await new FileMessageStore({ filePath: process.argv[1] }).open();`,
+    `await store.enqueue({ id: "snapshot-pending-out", destination: "peer-b", payload: { value: 1 } });`,
+    `await store.enqueue({ id: "snapshot-delivered-out", destination: "peer-b", payload: { value: 2 } });`,
+    `await store.markOutboxDelivered("snapshot-delivered-out", { ok: true });`,
+    `await store.acceptInbox({ id: "snapshot-pending-in", source: "peer-a", destination: "peer-b", payload: { value: 3 } });`,
+    `await store.acceptInbox({ id: "snapshot-completed-in", source: "peer-a", destination: "peer-b", payload: { value: 4 } });`,
+    `await store.markInboxCompleted("snapshot-completed-in", { handled: true });`,
+    "await store.compact();",
+    "process.exit(0);",
+  ].join("\n");
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, filePath], {
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr || child.error?.message);
+
+  await unlink(`${filePath}.lock`);
+  const recovered = await new FileMessageStore({ filePath }).open();
+  assert.deepEqual(
+    recovered.listPendingOutbox().map((item) => item.message.id),
+    ["snapshot-pending-out"],
+  );
+  assert.deepEqual(
+    recovered.listPendingInbox().map((item) => item.message.id),
+    ["snapshot-pending-in"],
+  );
+  const duplicate = await recovered.acceptInbox({
+    id: "snapshot-completed-in",
+    source: "peer-a",
+    destination: "peer-b",
+    payload: { value: 4 },
+  });
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.status, "completed");
+  await recovered.close();
+});
