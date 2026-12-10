@@ -185,3 +185,50 @@ test("does not replace the journal when the compacted snapshot exceeds record li
   await store.enqueue({ id: "three", destination: "peer-b", payload: { ok: true } });
   await store.close();
 });
+
+
+test("persists bounded retry attempts, dead-letters, and supports explicit redrive", async (t) => {
+  const { filePath } = await fixture(t);
+  let store = await new FileMessageStore({ filePath }).open();
+  await store.enqueue({ id: "will-dead-letter", destination: "peer-b", payload: { value: 1 } });
+
+  const first = await store.recordOutboxFailure("will-dead-letter", {
+    error: "connection refused",
+    attemptedAt: 10_000,
+    backoffMs: 500,
+    maxAttempts: 2,
+  });
+  assert.equal(first.status, "pending");
+  assert.equal(first.attempts, 1);
+  assert.equal(first.nextAttemptAt, 10_500);
+  assert.equal(store.listPendingOutbox().length, 1);
+
+  const second = await store.recordOutboxFailure("will-dead-letter", {
+    error: "still offline",
+    attemptedAt: 10_500,
+    backoffMs: 500,
+    maxAttempts: 2,
+  });
+  assert.equal(second.status, "dead-letter");
+  assert.equal(second.attempts, 2);
+  assert.equal(second.nextAttemptAt, null);
+  assert.equal(store.listPendingOutbox().length, 0);
+  assert.equal(store.listDeadLetterOutbox().length, 1);
+
+  await store.compact();
+  await store.close();
+  store = await new FileMessageStore({ filePath }).open();
+  assert.equal(store.listDeadLetterOutbox()[0].lastError, "still offline");
+  await assert.rejects(
+    store.recordOutboxFailure("will-dead-letter", { error: "not allowed" }),
+    /Only pending outbox messages/,
+  );
+
+  const redriven = await store.redriveDeadLetterOutbox("will-dead-letter");
+  assert.equal(redriven.status, "pending");
+  assert.equal(redriven.attempts, 0);
+  assert.equal(redriven.lastError, null);
+  assert.equal(redriven.nextAttemptAt, null);
+  assert.equal(store.listDeadLetterOutbox().length, 0);
+  await store.close();
+});
