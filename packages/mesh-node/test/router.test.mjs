@@ -25,11 +25,11 @@ async function makeLine() {
 
 test("routes a message across three separate peer instances over two TCP hops", async (t) => {
   const peers = await makeLine(); t.after(() => peers.close());
-  const delivered = new Promise((resolve) => {
-    new MeshRouter({ peer: peers.charlie, onDeliver: resolve }).start();
-  });
+  const charlieRouter = new MeshRouter({ peer: peers.charlie });
+  const delivered = new Promise((resolve) => { charlieRouter.onDeliver = resolve; });
+  charlieRouter.start();
   const errors = [];
-  new MeshRouter({ peer: peers.bob, routes: { charlie: "charlie" }, onError: (error) => errors.push(error) }).start();
+  const bobRouter = new MeshRouter({ peer: peers.bob, routes: { charlie: "charlie" }, onError: (error) => errors.push(error) }).start();
   const aliceRouter = new MeshRouter({ peer: peers.alice, routes: { charlie: "bob" } }).start();
 
   const sent = await aliceRouter.send("charlie", { kind: "distributed-ping", sequence: 9 });
@@ -43,16 +43,21 @@ test("routes a message across three separate peer instances over two TCP hops", 
   assert.deepEqual(result.body, { kind: "distributed-ping", sequence: 9 });
   assert.deepEqual(result.path, ["alice", "bob", "charlie"]);
   assert.deepEqual(errors, []);
+  aliceRouter.stop();
+  bobRouter.stop();
+  charlieRouter.stop();
 });
 
 test("rejects a route whose next hop would revisit a peer", async (t) => {
   const peers = await makeLine(); t.after(() => peers.close());
   const errors = [];
-  new MeshRouter({ peer: peers.bob, routes: { charlie: "alice" }, onError: (error) => errors.push(error) }).start();
+  const bobRouter = new MeshRouter({ peer: peers.bob, routes: { charlie: "alice" }, onError: (error) => errors.push(error) }).start();
   const aliceRouter = new MeshRouter({ peer: peers.alice, routes: { charlie: "bob" } }).start();
   await aliceRouter.send("charlie", { kind: "loop-test" });
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.ok(errors.some((error) => /route loop/i.test(error.message)));
+  aliceRouter.stop();
+  bobRouter.stop();
 });
 
 test("validates route configuration and message bodies", async (t) => {
@@ -61,4 +66,37 @@ test("validates route configuration and message bodies", async (t) => {
   const router = new MeshRouter({ peer: peers.alice });
   await assert.rejects(router.send("charlie", "not an object"), /JSON object/);
   await assert.rejects(router.send("charlie", { kind: "unroutable" }), /No route configured/);
+});
+
+test("enforces one active router per peer and restores the prior message handler", () => {
+  const messages = [];
+  const peer = {
+    id: "test-peer",
+    emitMessage: (message) => messages.push(message),
+    async send() {},
+  };
+  const first = new MeshRouter({ peer });
+  const second = new MeshRouter({ peer });
+
+  first.start();
+  assert.throws(() => second.start(), /already attached/);
+  peer.emitMessage({ from: "remote", payload: {} });
+  assert.equal(messages.length, 1);
+
+  first.stop();
+  assert.equal(peer.emitMessage !== null, true);
+  peer.emitMessage({ from: "remote", payload: {} });
+  assert.equal(messages.length, 2);
+
+  second.start();
+  second.stop();
+  assert.equal(peer.emitMessage !== null, true);
+  peer.emitMessage({ from: "remote", payload: {} });
+  assert.equal(messages.length, 3);
+});
+
+test("rejects non-function delivery and error callbacks", () => {
+  const peer = { id: "test-peer", async send() {} };
+  assert.throws(() => new MeshRouter({ peer, onDeliver: null }), /must be functions/);
+  assert.throws(() => new MeshRouter({ peer, onError: "nope" }), /must be functions/);
 });
