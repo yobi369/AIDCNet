@@ -1,6 +1,7 @@
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { FileMessageStore } from "../src/message-store.mjs";
@@ -246,4 +247,36 @@ test("creates and maintains a private journal file mode", async (t) => {
   await store.compact();
   assert.equal((await stat(filePath)).mode & 0o777, 0o600);
   await store.close();
+});
+
+
+test("recovers committed messages after an abrupt child-process exit", async (t) => {
+  const { filePath } = await fixture(t);
+  const moduleUrl = new URL("../src/message-store.mjs", import.meta.url).href;
+  const script = [
+    `import { FileMessageStore } from ${JSON.stringify(moduleUrl)};`,
+    `const store = await new FileMessageStore({ filePath: process.argv[1] }).open();`,
+    `await store.enqueue({ id: "survives-process-exit", destination: "peer-b", payload: { durable: true } });`,
+    "process.exit(0);",
+  ].join("\n");
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script, filePath], {
+    encoding: "utf8",
+  });
+  assert.equal(child.status, 0, child.stderr || child.error?.message);
+  const staleLock = JSON.parse(await readFile(`${filePath}.lock`, "utf8"));
+  assert.equal(Number.isInteger(staleLock.pid), true);
+
+  await assert.rejects(
+    new FileMessageStore({ filePath }).open(),
+    /already locked/,
+  );
+
+  // The child has exited, so manual stale-lock removal is now safe.
+  await unlink(`${filePath}.lock`);
+  const recovered = await new FileMessageStore({ filePath }).open();
+  assert.deepEqual(
+    recovered.listPendingOutbox().map((item) => item.message.id),
+    ["survives-process-exit"],
+  );
+  await recovered.close();
 });
