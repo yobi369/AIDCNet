@@ -302,6 +302,7 @@ test("retries a persisted outbound message after the destination becomes reachab
   assert.equal(store.listPendingOutbox().length, 1);
   assert.equal(store.listPendingOutbox()[0].attempts, 1);
   assert.ok(store.listPendingOutbox()[0].nextAttemptAt > Date.now());
+  assert.deepEqual(await alice.retryPendingOutbox(), []);
 
   const bob = new MeshPeer({ id: "bob", allowInsecure: true });
   const bobAddress = await bob.listen();
