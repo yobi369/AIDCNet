@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { FileMessageStore } from "../src/message-store.mjs";
@@ -233,5 +233,17 @@ test("persists bounded retry attempts, dead-letters, and supports explicit redri
   assert.equal(redriven.lastError, null);
   assert.equal(redriven.nextAttemptAt, null);
   assert.equal(store.listDeadLetterOutbox().length, 0);
+  await store.close();
+});
+
+
+test("creates and maintains a private journal file mode", async (t) => {
+  if (process.platform === "win32") return t.skip("POSIX file mode bits are not enforced on Windows");
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({ filePath }).open();
+  assert.equal((await stat(filePath)).mode & 0o777, 0o600);
+  await store.enqueue({ id: "private", destination: "peer-b", payload: { secret: "not-public" } });
+  await store.compact();
+  assert.equal((await stat(filePath)).mode & 0o777, 0o600);
   await store.close();
 });
