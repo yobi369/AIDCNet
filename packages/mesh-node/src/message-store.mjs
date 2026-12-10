@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
@@ -123,6 +123,57 @@ export class FileMessageStore {
     }
   }
 
+
+  async compact() {
+    this.#assertWritable();
+    const operation = this.writeChain.then(async () => {
+      this.#assertWritable();
+      const snapshot = {
+        type: "snapshot",
+        outbox: [...this.outbox.values()].map(cloneJson),
+        inbox: [...this.inbox.values()].map(cloneJson),
+      };
+      const line = JSON.stringify(snapshot) + "\n";
+      const bytes = Buffer.byteLength(line, "utf8");
+      if (bytes > this.maxRecordBytes) throw new RangeError("Compacted journal snapshot exceeds maxRecordBytes");
+      if (bytes > this.maxJournalBytes) throw new RangeError("Compacted journal snapshot exceeds maxJournalBytes");
+
+      const tempPath = `${this.filePath}.compact-${randomUUID()}.tmp`;
+      let tempHandle;
+      const oldHandle = this.handle;
+      try {
+        tempHandle = await open(tempPath, "wx", 0o600);
+        await tempHandle.writeFile(line);
+        await tempHandle.sync();
+        await tempHandle.close();
+        tempHandle = null;
+        await oldHandle.close();
+        this.handle = null;
+        await rename(tempPath, this.filePath);
+        this.handle = await open(this.filePath, "a+");
+        this.journalBytes = bytes;
+        const directoryHandle = await open(path.dirname(this.filePath), "r");
+        try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
+        return { journalBytes: bytes, outboxEntries: this.outbox.size, inboxEntries: this.inbox.size };
+      } catch (error) {
+        if (tempHandle) await tempHandle.close().catch(() => {});
+        await unlink(tempPath).catch(() => {});
+        if (!this.handle) {
+          try {
+            this.handle = await open(this.filePath, "a+");
+            this.journalBytes = (await this.handle.stat()).size;
+          } catch {
+            this.writeFailed = true;
+          }
+        }
+        if (!this.handle) this.writeFailed = true;
+        throw error;
+      }
+    });
+    this.writeChain = operation.catch(() => {});
+    return operation;
+  }
+
   async enqueue(message) {
     this.#assertOpen();
     if (!message || !validId(message.id) || typeof message.destination !== "string" || !message.destination ||
@@ -228,6 +279,28 @@ export class FileMessageStore {
   }
 
   #apply(event) {
+    if (!event || typeof event !== "object") throw new Error("Invalid message journal event");
+    if (event.type === "snapshot" && Array.isArray(event.outbox) && Array.isArray(event.inbox)) {
+      const outbox = new Map();
+      const inbox = new Map();
+      for (const item of event.outbox) {
+        if (!item?.message?.id || !validId(item.message.id) || !["pending", "delivered"].includes(item.status)) {
+          throw new Error("Invalid outbox entry in message journal snapshot");
+        }
+        if (outbox.has(item.message.id)) throw new Error("Duplicate outbox ID in message journal snapshot");
+        outbox.set(item.message.id, item);
+      }
+      for (const item of event.inbox) {
+        if (!item?.message?.id || !validId(item.message.id) || !["pending", "completed"].includes(item.status)) {
+          throw new Error("Invalid inbox entry in message journal snapshot");
+        }
+        if (inbox.has(item.message.id)) throw new Error("Duplicate inbox ID in message journal snapshot");
+        inbox.set(item.message.id, item);
+      }
+      this.outbox = outbox;
+      this.inbox = inbox;
+      return;
+    }
     if (!event || typeof event !== "object") throw new Error("Invalid message journal event");
     if (event.type === "outbox-put" && event.message?.id) {
       this.outbox.set(event.message.id, { message: event.message, status: "pending", receipt: null });
