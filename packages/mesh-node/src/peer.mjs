@@ -39,7 +39,7 @@ export class MeshPeer {
     if (!Number.isInteger(socketTimeoutMs) || socketTimeoutMs < 1 || socketTimeoutMs > 300_000) throw new RangeError("socketTimeoutMs must be an integer between 1 and 300000");
     this.id = id; this.host = host; this.maxClockSkewMs = maxClockSkewMs; this.socketTimeoutMs = socketTimeoutMs; this.maxConnections = maxConnections;
     this.peers = new Map(); this.replays = new Map(); this.activeSockets = new Set(); this.server = null; this.address = null; this.emitMessage = null; this.tlsOptions = tlsOptions; this.allowInsecure = allowInsecure;
-    if (messageStore !== null && (!messageStore || typeof messageStore.enqueue !== "function" || typeof messageStore.markOutboxDelivered !== "function" || typeof messageStore.listPendingOutbox !== "function" || typeof messageStore.acceptInbox !== "function" || typeof messageStore.markInboxCompleted !== "function" || typeof messageStore.listPendingInbox !== "function")) throw new TypeError("messageStore must implement the FileMessageStore interface");
+    if (messageStore !== null && (!messageStore || typeof messageStore.enqueue !== "function" || typeof messageStore.markOutboxDelivered !== "function" || typeof messageStore.listPendingOutbox !== "function" || typeof messageStore.recordOutboxFailure !== "function" || typeof messageStore.listDeadLetterOutbox !== "function" || typeof messageStore.redriveDeadLetterOutbox !== "function" || typeof messageStore.acceptInbox !== "function" || typeof messageStore.markInboxCompleted !== "function" || typeof messageStore.listPendingInbox !== "function")) throw new TypeError("messageStore must implement the FileMessageStore interface");
     this.messageStore = messageStore; this.inflightInbox = new Map();
   }
 
@@ -118,14 +118,30 @@ export class MeshPeer {
    * Persist before sending. A successful return means the remote handler
    * completed and the local delivered transition was fsynced.
    */
-  async sendDurable(to, payload, { id = randomUUID() } = {}) {
+  async sendDurable(to, payload, { id = randomUUID(), maxAttempts = 5, backoffMs = 1000 } = {}) {
     if (!this.messageStore) throw new Error("A messageStore is required for durable sending");
     if (!this.peers.has(to)) throw new Error("Unknown destination peer");
     if (!isPlainObject(payload)) throw new TypeError("Payload must be a JSON object");
     if (typeof id !== "string" || id.length < 1 || id.length > 128) throw new TypeError("Message id must be a non-empty string of at most 128 characters");
     if (!this.tlsOptions && !this.allowInsecure) throw new Error("TLS is required unless allowInsecure is explicitly enabled");
-    await this.messageStore.enqueue({ id, destination: to, payload });
-    const receipt = await this.send(to, payload, { id });
+    const queued = await this.messageStore.enqueue({ id, destination: to, payload });
+    if (queued.status === "dead-letter") throw new Error("Outbox message is dead-lettered; explicitly redrive it before sending");
+    if (queued.nextAttemptAt && queued.nextAttemptAt > Date.now()) throw new Error("Outbox message is waiting for its retry backoff window");
+    let receipt;
+    try {
+      receipt = await this.send(to, payload, { id });
+    } catch (error) {
+      try {
+        await this.messageStore.recordOutboxFailure(id, {
+          error: error instanceof Error ? error.message : String(error),
+          maxAttempts,
+          backoffMs,
+        });
+      } catch (storeError) {
+        throw new AggregateError([error, storeError], "Send failed and its retry state could not be persisted");
+      }
+      throw error;
+    }
     await this.messageStore.markOutboxDelivered(id, receipt);
     return receipt;
   }
@@ -134,22 +150,41 @@ export class MeshPeer {
    * Retry one attempt for each pending outbox item. Scheduling, backoff,
    * expiry, and dead-letter policy remain the caller's responsibility.
    */
-  async retryPendingOutbox({ limit = 100 } = {}) {
+  async retryPendingOutbox({ limit = 100, maxAttempts = 5, backoffMs = 1000, now = Date.now() } = {}) {
     if (!this.messageStore) throw new Error("A messageStore is required for durable sending");
     if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("limit must be an integer between 1 and 10000");
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) throw new RangeError("maxAttempts must be an integer between 1 and 100");
+    if (!Number.isSafeInteger(backoffMs) || backoffMs < 0 || backoffMs > 3_600_000) throw new RangeError("backoffMs must be an integer between 0 and 3600000");
+    if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("now must be a non-negative safe integer");
     const results = [];
     for (const item of this.messageStore.listPendingOutbox().slice(0, limit)) {
-      try {
-        const receipt = await this.send(item.message.destination, item.message.payload, { id: item.message.id });
-        await this.messageStore.markOutboxDelivered(item.message.id, receipt);
-        results.push({ id: item.message.id, status: "delivered" });
-      } catch (error) {
-        results.push({ id: item.message.id, status: "pending", error: error instanceof Error ? error.message : String(error) });
+      if (item.nextAttemptAt && item.nextAttemptAt > now) {
+        results.push({ id: item.message.id, status: "deferred", nextAttemptAt: item.nextAttemptAt });
+        continue;
       }
+      let receipt;
+      try {
+        receipt = await this.send(item.message.destination, item.message.payload, { id: item.message.id });
+      } catch (error) {
+        const updated = await this.messageStore.recordOutboxFailure(item.message.id, {
+          error: error instanceof Error ? error.message : String(error),
+          attemptedAt: now,
+          maxAttempts,
+          backoffMs,
+        });
+        results.push({
+          id: item.message.id,
+          status: updated.status,
+          attempts: updated.attempts,
+          nextAttemptAt: updated.nextAttemptAt,
+        });
+        continue;
+      }
+      await this.messageStore.markOutboxDelivered(item.message.id, receipt);
+      results.push({ id: item.message.id, status: "delivered" });
     }
     return results;
   }
-
   /**
    * Re-run pending inbox handlers after the application has installed
    * emitMessage. Failed handlers remain pending for a later recovery attempt.
