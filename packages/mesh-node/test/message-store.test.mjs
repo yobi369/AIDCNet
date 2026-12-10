@@ -131,3 +131,57 @@ test("rejects a journal that already exceeds the configured size limit", async (
     /exceeds maxJournalBytes/,
   );
 });
+
+
+test("compacts journal history into a durable snapshot without losing message state", async (t) => {
+  const { filePath } = await fixture(t);
+  let store = await new FileMessageStore({ filePath }).open();
+  await store.enqueue({ id: "out-pending", destination: "peer-b", payload: { value: 1 } });
+  await store.enqueue({ id: "out-delivered", destination: "peer-b", payload: { value: 2 } });
+  await store.markOutboxDelivered("out-delivered", { ack: true });
+  await store.acceptInbox({ id: "in-pending", source: "peer-a", destination: "peer-b", payload: { value: 3 } });
+  await store.acceptInbox({ id: "in-completed", source: "peer-a", destination: "peer-b", payload: { value: 4 } });
+  await store.markInboxCompleted("in-completed", { handled: true });
+
+  const beforeBytes = Buffer.byteLength(await readFile(filePath, "utf8"));
+  const result = await store.compact();
+  const compacted = await readFile(filePath, "utf8");
+  assert.equal(result.outboxEntries, 2);
+  assert.equal(result.inboxEntries, 2);
+  assert.ok(Buffer.byteLength(compacted) < beforeBytes);
+  assert.equal(compacted.trim().startsWith('{"type":"snapshot"'), true);
+
+  await store.enqueue({ id: "after-compact", destination: "peer-c", payload: { value: 5 } });
+  await store.close();
+
+  store = await new FileMessageStore({ filePath }).open();
+  assert.deepEqual(store.listPendingOutbox().map((item) => item.message.id).sort(), ["after-compact", "out-pending"]);
+  assert.deepEqual(store.listPendingInbox().map((item) => item.message.id), ["in-pending"]);
+  const duplicate = await store.acceptInbox({
+    id: "in-completed", source: "peer-a", destination: "peer-b", payload: { value: 4 },
+  });
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.status, "completed");
+  await assert.rejects(
+    store.acceptInbox({ id: "in-completed", source: "peer-a", destination: "peer-b", payload: { value: 99 } }),
+    /different content/,
+  );
+  await store.close();
+});
+
+test("does not replace the journal when the compacted snapshot exceeds record limits", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({
+    filePath,
+    maxJournalBytes: 4096,
+    maxRecordBytes: 300,
+  }).open();
+  await store.enqueue({ id: "one", destination: "peer-b", payload: { value: "x".repeat(40) } });
+  await store.enqueue({ id: "two", destination: "peer-b", payload: { value: "y".repeat(40) } });
+  const before = await readFile(filePath, "utf8");
+
+  await assert.rejects(store.compact(), /snapshot exceeds maxRecordBytes/);
+  assert.equal(await readFile(filePath, "utf8"), before);
+  await store.enqueue({ id: "three", destination: "peer-b", payload: { ok: true } });
+  await store.close();
+});
