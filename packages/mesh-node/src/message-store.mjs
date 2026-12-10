@@ -143,7 +143,7 @@ export class FileMessageStore {
     const operation = this.writeChain.then(async () => {
       this.#assertOpen();
       const line = JSON.stringify(event) + "\n";
-      await this.handle.write(line);
+      await this.handle.writeFile(line);
       await this.handle.sync();
       this.#apply(event);
     });
