@@ -20,9 +20,9 @@ Plaintext mode requires explicit `allowInsecure: true`; use it only for isolated
 
 ## Important limitations
 
-This is a research milestone and has not undergone an independent security audit. The implementation does not provide automated certificate issuance/rotation/revocation, secure key distribution, durable replay protection, transport-integrated persistent delivery and retry scheduling, backpressure, connection-flood controls, peer discovery, membership consensus, production-grade multi-hop routing, or application-level authorization. The replay cache is process-local and resets on restart. A positive transport acknowledgement means the receiving peer's configured in-process message handler completed successfully. With `MeshRouter`, this completion is awaited across forwarding hops, including the final `onDeliver` callback. This is still volatile: no message or handler state is persisted, and a process crash can lose work. Do not expose it to the public internet or use it for sensitive production workloads.
+This is a research milestone and has not undergone an independent security audit. The implementation does not provide automated certificate issuance/rotation/revocation, secure key distribution, durable replay protection, automatic retry scheduling, backpressure, connection-flood controls, peer discovery, membership consensus, production-grade multi-hop routing, or application-level authorization. The nonce replay cache is process-local and resets on restart. Do not expose it to the public internet or use it for sensitive production workloads.
 
-A first local append-only persistence primitive, `FileMessageStore`, is now available from `src/message-store.mjs`. It persists outbox/inbox state and recovers after restart, but it is not yet connected to `MeshPeer` or `MeshRouter`; it does not itself retry or deliver messages. See [durable delivery design and limitations](../../docs/DURABLE_DELIVERY.md), [the threat model](../../docs/THREAT_MODEL.md), [protocol notes](../../docs/PROTOCOL.md), and [validation plan](../../docs/VALIDATION_PLAN.md).
+An optional `FileMessageStore` can now be passed to `MeshPeer`. `sendDurable()` fsyncs an outbox record before sending and marks it delivered only after a valid completion acknowledgement. Incoming messages are persisted before the configured handler runs and marked complete after it succeeds. Repeated completed message IDs are acknowledged without invoking the handler again. After restart, call `recoverPendingInbox()` after installing `emitMessage`, and call `retryPendingOutbox()` to make one retry attempt for each pending outbound item. `MeshRouter` uses durable sending automatically when its underlying peer has a message store, preserving the route ID across hops. These are explicit recovery/retry operations, not a background worker. See [durable delivery design and limitations](../../docs/DURABLE_DELIVERY.md), [the threat model](../../docs/THREAT_MODEL.md), [protocol notes](../../docs/PROTOCOL.md), and [validation plan](../../docs/VALIDATION_PLAN.md).
 
 ## Run tests
 
@@ -84,3 +84,29 @@ const router = new MeshRouter({
 Register the next-hop peer (here, `node-b`) on the underlying transport before sending. Configure each forwarding peer's own route to the final destination. Call `router.stop()` when shutting down the routing overlay.
 
 The sender's `send()` result waits for the downstream router handlers and final `onDeliver` callback to complete across the configured route. This is an in-process completion acknowledgement only, not durable delivery: crashes, lost connections after side effects, or non-idempotent handlers can still produce loss or duplicate effects. Route metadata is not end-to-end signed, routes are static, and deduplication resets on process restart. See [multi-hop routing notes](../../docs/multi-hop-routing.md). This feature is experimental and not production-ready.
+
+
+## Optional durable delivery
+
+Open one journal per peer process and keep its path on a protected local filesystem. Configure the peer with the store:
+
+```js
+import { FileMessageStore } from "./src/message-store.mjs";
+
+const store = await new FileMessageStore({
+  filePath: process.env.AIDCNET_JOURNAL_PATH,
+}).open();
+
+const peer = new MeshPeer({ id: "node-a", tlsOptions, messageStore: store });
+peer.emitMessage = async (message) => {
+  // Make application side effects idempotent using message.id.
+  await handleApplicationMessage(message);
+};
+
+// After registering peers and installing the handler:
+await peer.recoverPendingInbox();
+const receipt = await peer.sendDurable("node-b", { kind: "job", value: 1 });
+await peer.retryPendingOutbox(); // one attempt per pending item
+```
+
+Always close the peer before closing its store. The journal is single-process only. A crash after an application side effect but before inbox completion can repeat the handler, so this is at-least-once processing with idempotent-consumer requirements—not exactly-once execution. Retry scheduling, backoff, expiry, dead-letter handling, journal compaction, multi-process locking, and cross-system transactions remain unimplemented.

@@ -33,12 +33,14 @@ function isPlainObject(value) { return value !== null && typeof value === "objec
  * substitute for a reviewed SAN-based identity and certificate lifecycle.
  */
 export class MeshPeer {
-  constructor({ id, host = "127.0.0.1", maxClockSkewMs = MAX_CLOCK_SKEW_MS, socketTimeoutMs = DEFAULT_SOCKET_TIMEOUT_MS, maxConnections = 128, tlsOptions = null, allowInsecure = false } = {}) {
+  constructor({ id, host = "127.0.0.1", maxClockSkewMs = MAX_CLOCK_SKEW_MS, socketTimeoutMs = DEFAULT_SOCKET_TIMEOUT_MS, maxConnections = 128, tlsOptions = null, allowInsecure = false, messageStore = null } = {}) {
     if (typeof id !== "string" || !/^[a-zA-Z0-9._-]{1,64}$/.test(id)) throw new TypeError("Peer id must be 1-64 safe identifier characters");
     if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > 4096) throw new RangeError("maxConnections must be an integer between 1 and 4096");
     if (!Number.isInteger(socketTimeoutMs) || socketTimeoutMs < 1 || socketTimeoutMs > 300_000) throw new RangeError("socketTimeoutMs must be an integer between 1 and 300000");
     this.id = id; this.host = host; this.maxClockSkewMs = maxClockSkewMs; this.socketTimeoutMs = socketTimeoutMs; this.maxConnections = maxConnections;
     this.peers = new Map(); this.replays = new Map(); this.activeSockets = new Set(); this.server = null; this.address = null; this.emitMessage = null; this.tlsOptions = tlsOptions; this.allowInsecure = allowInsecure;
+    if (messageStore !== null && (!messageStore || typeof messageStore.enqueue !== "function" || typeof messageStore.markOutboxDelivered !== "function" || typeof messageStore.listPendingOutbox !== "function" || typeof messageStore.acceptInbox !== "function" || typeof messageStore.markInboxCompleted !== "function" || typeof messageStore.listPendingInbox !== "function")) throw new TypeError("messageStore must implement the FileMessageStore interface");
+    this.messageStore = messageStore; this.inflightInbox = new Map();
   }
 
   registerPeer(id, { host = "127.0.0.1", port, secret, tlsOptions: peerTlsOptions = null } = {}) {
@@ -83,11 +85,12 @@ export class MeshPeer {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 
-  async send(to, payload) {
+  async send(to, payload, { id = randomUUID() } = {}) {
     const target = this.peers.get(to); if (!target) throw new Error("Unknown destination peer");
     if (!isPlainObject(payload)) throw new TypeError("Payload must be a JSON object");
+    if (typeof id !== "string" || id.length < 1 || id.length > 128) throw new TypeError("Message id must be a non-empty string of at most 128 characters");
     if (!this.tlsOptions && !this.allowInsecure) throw new Error("TLS is required unless allowInsecure is explicitly enabled");
-    const unsigned = { version: PROTOCOL_VERSION, id: randomUUID(), from: this.id, to, timestamp: Date.now(), nonce: randomBytes(16).toString("hex"), payload };
+    const unsigned = { version: PROTOCOL_VERSION, id, from: this.id, to, timestamp: Date.now(), nonce: randomBytes(16).toString("hex"), payload };
     const envelope = { ...unsigned, signature: sign(target.secret, unsigned) }; const frame = encodeFrame(envelope);
     return await new Promise((resolve, reject) => {
       const connectionOptions = { host: target.host, port: target.port };
@@ -109,6 +112,93 @@ export class MeshPeer {
       });
       socket.once(this.tlsOptions ? "secureConnect" : "connect", () => socket.write(frame));
     });
+  }
+
+  /**
+   * Persist before sending. A successful return means the remote handler
+   * completed and the local delivered transition was fsynced.
+   */
+  async sendDurable(to, payload, { id = randomUUID() } = {}) {
+    if (!this.messageStore) throw new Error("A messageStore is required for durable sending");
+    if (!this.peers.has(to)) throw new Error("Unknown destination peer");
+    if (!isPlainObject(payload)) throw new TypeError("Payload must be a JSON object");
+    if (typeof id !== "string" || id.length < 1 || id.length > 128) throw new TypeError("Message id must be a non-empty string of at most 128 characters");
+    if (!this.tlsOptions && !this.allowInsecure) throw new Error("TLS is required unless allowInsecure is explicitly enabled");
+    await this.messageStore.enqueue({ id, destination: to, payload });
+    const receipt = await this.send(to, payload, { id });
+    await this.messageStore.markOutboxDelivered(id, receipt);
+    return receipt;
+  }
+
+  /**
+   * Retry one attempt for each pending outbox item. Scheduling, backoff,
+   * expiry, and dead-letter policy remain the caller's responsibility.
+   */
+  async retryPendingOutbox({ limit = 100 } = {}) {
+    if (!this.messageStore) throw new Error("A messageStore is required for durable sending");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("limit must be an integer between 1 and 10000");
+    const results = [];
+    for (const item of this.messageStore.listPendingOutbox().slice(0, limit)) {
+      try {
+        const receipt = await this.send(item.message.destination, item.message.payload, { id: item.message.id });
+        await this.messageStore.markOutboxDelivered(item.message.id, receipt);
+        results.push({ id: item.message.id, status: "delivered" });
+      } catch (error) {
+        results.push({ id: item.message.id, status: "pending", error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return results;
+  }
+
+  /**
+   * Re-run pending inbox handlers after the application has installed
+   * emitMessage. Failed handlers remain pending for a later recovery attempt.
+   */
+  async recoverPendingInbox({ limit = 100 } = {}) {
+    if (!this.messageStore) throw new Error("A messageStore is required for durable inbox recovery");
+    if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) throw new RangeError("limit must be an integer between 1 and 10000");
+    const results = [];
+    for (const item of this.messageStore.listPendingInbox().slice(0, limit)) {
+      try {
+        await this.#dispatchMessage({
+          id: item.message.id,
+          from: item.message.source,
+          to: item.message.destination,
+          payload: item.message.payload,
+        });
+        results.push({ id: item.message.id, status: "completed" });
+      } catch (error) {
+        results.push({ id: item.message.id, status: "pending", error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return results;
+  }
+
+  async #dispatchMessage(message) {
+    if (!this.messageStore) {
+      if (typeof this.emitMessage === "function") await this.emitMessage(message);
+      return;
+    }
+    const active = this.inflightInbox.get(message.id);
+    if (active) return active;
+    const operation = (async () => {
+      const accepted = await this.messageStore.acceptInbox({
+        id: message.id,
+        source: message.from,
+        destination: message.to,
+        payload: message.payload,
+      });
+      if (accepted.status === "completed") return;
+      if (typeof this.emitMessage !== "function") throw new Error("No message handler configured for durable inbox delivery");
+      await this.emitMessage(message);
+      await this.messageStore.markInboxCompleted(message.id);
+    })();
+    this.inflightInbox.set(message.id, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.inflightInbox.get(message.id) === operation) this.inflightInbox.delete(message.id);
+    }
   }
 
   #acceptEnvelope(envelope, certificatePeerId = null) {
@@ -142,7 +232,7 @@ export class MeshPeer {
       if (buffer.length < length + 4) return; if (buffer.length !== length + 4) return this.#replyError(socket, "Unexpected trailing data");
       handled = true;
       try { const envelope = JSON.parse(buffer.subarray(4).toString("utf8")); const message = this.#acceptEnvelope(envelope, certificatePeerId);
-        if (typeof this.emitMessage === "function") await this.emitMessage(message);
+        await this.#dispatchMessage(message);
         if (!socket.destroyed) sendFrame(socket, { ok: true, id: message.id, receivedAt: Date.now() });
       } catch (error) { this.#replyError(socket, error instanceof Error ? error.message : "Invalid message"); }
     });

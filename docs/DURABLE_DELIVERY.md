@@ -1,26 +1,46 @@
-# Durable delivery journal — design and current scope
+# Durable delivery — implementation and current limits
 
-## First implementation slice
+## Implemented transport integration
 
-`FileMessageStore` is an append-only, newline-delimited JSON journal for the mesh-node package. It uses Node's filesystem APIs and calls `fsync` (`FileHandle.sync`) before resolving each state-changing operation.
+`FileMessageStore` is an append-only, newline-delimited JSON journal for one mesh-node process. It calls `FileHandle.sync()` before a state-changing operation resolves.
 
-The journal currently persists two independent state machines:
+The optional store is passed to `new MeshPeer({ ..., messageStore })`:
 
-- **Outbox:** `pending` after `enqueue`; `delivered` after `markOutboxDelivered`.
-- **Inbox:** `pending` after `acceptInbox`; `completed` after `markInboxCompleted`.
+- **Outbound:** `sendDurable(to, payload, { id })` writes the outbox record before opening a connection. It marks the record delivered only after receiving a valid positive acknowledgement carrying the same message ID.
+- **Retry:** `retryPendingOutbox({ limit })` makes one attempt for each selected pending record. The caller owns scheduling, backoff, expiry, and repeated invocation.
+- **Inbound:** the peer persists the inbox record before calling `emitMessage`. It marks the inbox completed only after the handler resolves. A handler failure leaves the record pending and returns a negative acknowledgement.
+- **Duplicate suppression:** a repeated message ID with identical content is not passed to a handler again after its inbox state is completed. Reusing an ID with different content is rejected.
+- **Restart recovery:** after opening the same journal and installing `emitMessage`, call `recoverPendingInbox({ limit })` to replay pending inbox work.
+- **Routing:** when a `MeshRouter` uses a peer configured with a message store, forwarding uses `sendDurable` and preserves the route ID across hops.
 
-A message ID is unique within each journal state machine. Repeating an inbox ID with identical content is reported as a duplicate; reusing it with different content is rejected. On startup, complete records are replayed. An incomplete final line is treated as a torn append and truncated. A corrupt complete record fails startup closed rather than silently discarding history.
+The retry and recovery methods are explicit APIs. There is no background worker or automatic startup scheduler.
 
-## Deliberate constraints
+## Journal state and recovery
 
-- One process must own a journal path. This first implementation does not provide inter-process locking, distributed coordination, compaction, encryption at rest, or multi-host replication.
-- The journal is a local durability primitive, not a transport integration. `MeshPeer.send` and `MeshRouter.send` do not yet automatically enqueue, retry, or recover messages.
-- The outbox/inbox methods are state primitives; a worker, retry scheduler, expiry policy, and bounded queue policy are not implemented yet.
-- A pending inbox record can be replayed after restart, but a crash after an application side effect and before `markInboxCompleted` can repeat that side effect. Consumers must make side effects idempotent or commit their own effect and inbox completion in one database transaction. This file journal cannot provide that cross-system transaction.
-- A successful outbox completion must be written only after the sender has received a valid completion acknowledgement. A lost acknowledgement can leave a message pending even if the receiver already performed the work.
+The journal persists two state machines:
 
-## Delivery semantics target
+- **Outbox:** `pending` after enqueue; `delivered` after a successful remote completion acknowledgement.
+- **Inbox:** `pending` after durable acceptance; `completed` after the application handler resolves.
 
-The intended next layer is **at-least-once attempts with stable message IDs and idempotent consumer processing**, not exactly-once execution. Retry policy must be bounded by attempt count, expiry/dead-letter handling, and backoff. An acknowledgement is only as durable as the receiver's persistence and application transaction boundary.
+A message ID is unique within each journal state machine. On startup, complete records are replayed. An incomplete final line is treated as a torn append and truncated. A corrupt complete record fails startup closed rather than silently discarding history.
 
-Before production consideration, this design needs crash-injection tests, filesystem and disk-full behavior tests, journal compaction and size limits, secure file permissions, multi-process ownership enforcement, and independent review.
+## Delivery semantics
+
+This provides **at-least-once processing attempts**, not exactly-once execution.
+
+If the receiver completes an application side effect but crashes before persisting inbox completion, recovery may invoke the handler again. Application handlers must therefore be idempotent using the stable message ID, or atomically commit their side effect and inbox completion in an application database transaction. The file journal cannot create a transaction spanning an unrelated application database.
+
+If the receiver completes work but the acknowledgement is lost, the sender may retain a pending outbox record. Retrying the same stable ID lets the receiver suppress a duplicate after its inbox state is completed.
+
+## Deliberate constraints and remaining work
+
+- One process must own a journal path. There is no inter-process lock or distributed coordination.
+- No automatic retry worker, bounded attempt counter, exponential backoff, expiry, or dead-letter queue.
+- No journal compaction, rotation, maximum journal size, or disk quota policy.
+- No encryption at rest or explicit secure-file-permission policy.
+- No crash-injection or disk-full test matrix yet.
+- The transport nonce replay cache remains in memory and resets on restart; durable inbox IDs provide a separate duplicate check but do not replace a durable cryptographic replay database.
+- No multi-host replication, consensus, or cross-system transactional guarantee.
+- Route metadata remains hop-by-hop and is not an end-to-end signed application protocol.
+
+Before production consideration, add crash-injection and filesystem-failure tests, journal compaction and size limits, secure permissions, multi-process ownership enforcement, bounded retry/dead-letter policy, and independent security review.

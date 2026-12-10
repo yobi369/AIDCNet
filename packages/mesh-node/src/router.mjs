@@ -115,7 +115,8 @@ export class MeshRouter {
         visited: [...route.visited, this.peer.id],
       },
     };
-    await this.peer.send(nextHop, forwarded);
+    if (this.peer.messageStore) await this.peer.sendDurable(nextHop, forwarded, { id: route.id });
+    else await this.peer.send(nextHop, forwarded);
   }
 
   async #receive(message) {
