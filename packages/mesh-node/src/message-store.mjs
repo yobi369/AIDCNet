@@ -361,8 +361,12 @@ export class FileMessageStore {
       if (!item || item.status !== "pending" || !Number.isInteger(event.attempts) || event.attempts !== (item.attempts ?? 0) + 1 ||
           !Number.isSafeInteger(event.attemptedAt) || typeof event.error !== "string" ||
           !Number.isInteger(event.maxAttempts) || event.maxAttempts < 1 || event.maxAttempts > 100 ||
+          event.attempts > event.maxAttempts ||
           !Number.isSafeInteger(event.backoffMs) || event.backoffMs < 0 || event.backoffMs > 3_600_000 ||
-          !["pending", "dead-letter"].includes(event.status)) {
+          !["pending", "dead-letter"].includes(event.status) ||
+          event.status !== (event.attempts >= event.maxAttempts ? "dead-letter" : "pending") ||
+          (event.status === "pending" && !Number.isSafeInteger(event.nextAttemptAt)) ||
+          (event.status === "dead-letter" && event.nextAttemptAt !== null)) {
         throw new Error("Journal contains an invalid outbox attempt transition");
       }
       item.attempts = event.attempts;
