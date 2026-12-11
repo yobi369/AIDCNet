@@ -27,8 +27,8 @@ test("reports journal capacity and durable state counts without mutating the sto
   assert.equal(stats.maxJournalBytes, 4096);
   assert.equal(stats.remainingJournalBytes, 4096 - stats.journalBytes);
   assert.equal(stats.utilization, stats.journalBytes / 4096);
-  assert.deepEqual(stats.outbox, { total: 2, pending: 1, delivered: 1, deadLetter: 0 });
-  assert.deepEqual(stats.inbox, { total: 2, pending: 1, completed: 1 });
+  assert.deepEqual(stats.outbox, { total: 2, pending: 1, delivered: 1, pruned: 0, deadLetter: 0 });
+  assert.deepEqual(stats.inbox, { total: 2, pending: 1, completed: 1, pruned: 0 });
   assert.equal(stats.writeFailed, false);
 
   await store.compact();
