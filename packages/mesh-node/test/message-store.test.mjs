@@ -14,7 +14,7 @@ async function fixture(t) {
 
 test("reports journal capacity and durable state counts without mutating the store", async (t) => {
   const { filePath } = await fixture(t);
-  const store = await new FileMessageStore({ filePath, maxJournalBytes: 4096 }).open();
+  const store = await new FileMessageStore({ filePath, maxJournalBytes: 4096, maxRecordBytes: 2048 }).open();
   await store.enqueue({ id: "pending-out", destination: "peer-b", payload: { value: 1 } });
   await store.enqueue({ id: "delivered-out", destination: "peer-b", payload: { value: 2 } });
   await store.markOutboxDelivered("delivered-out", { ok: true });
