@@ -403,7 +403,12 @@ export class FileMessageStore {
       const inbox = new Map();
       for (const item of event.outbox) {
         if (!item?.message?.id || !validId(item.message.id) || !["pending", "delivered", "dead-letter"].includes(item.status) ||
-            (item.pruned ? (!isFingerprint(item.fingerprint) || item.status !== "delivered" || "payload" in item.message) : (!item.message.payload || typeof item.message.payload !== "object" || Array.isArray(item.message.payload)))) {
+            (item.pruned !== undefined && item.pruned !== true) ||
+            (item.deliveredAt !== undefined && (!Number.isSafeInteger(item.deliveredAt) || item.deliveredAt < 0)) ||
+            (item.pruned ? (!isFingerprint(item.fingerprint) || item.status !== "delivered" ||
+              typeof item.message.destination !== "string" || !item.message.destination ||
+              !Number.isSafeInteger(item.deliveredAt) || "payload" in item.message) :
+              (!item.message.payload || typeof item.message.payload !== "object" || Array.isArray(item.message.payload)))) {
           throw new Error("Invalid outbox entry in message journal snapshot");
         }
         if (outbox.has(item.message.id)) throw new Error("Duplicate outbox ID in message journal snapshot");
@@ -411,7 +416,13 @@ export class FileMessageStore {
       }
       for (const item of event.inbox) {
         if (!item?.message?.id || !validId(item.message.id) || !["pending", "completed"].includes(item.status) ||
-            (item.pruned ? (!isFingerprint(item.fingerprint) || item.status !== "completed" || "payload" in item.message) : (!item.message.payload || typeof item.message.payload !== "object" || Array.isArray(item.message.payload)))) {
+            (item.pruned !== undefined && item.pruned !== true) ||
+            (item.completedAt !== undefined && (!Number.isSafeInteger(item.completedAt) || item.completedAt < 0)) ||
+            (item.pruned ? (!isFingerprint(item.fingerprint) || item.status !== "completed" ||
+              typeof item.message.source !== "string" || !item.message.source ||
+              typeof item.message.destination !== "string" || !item.message.destination ||
+              !Number.isSafeInteger(item.completedAt) || "payload" in item.message) :
+              (!item.message.payload || typeof item.message.payload !== "object" || Array.isArray(item.message.payload)))) {
           throw new Error("Invalid inbox entry in message journal snapshot");
         }
         if (inbox.has(item.message.id)) throw new Error("Duplicate inbox ID in message journal snapshot");
