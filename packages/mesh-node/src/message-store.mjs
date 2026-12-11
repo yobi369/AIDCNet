@@ -159,7 +159,7 @@ export class FileMessageStore {
         const metadata = kind === "outbox"
           ? { id: message.id, destination: message.destination }
           : { id: message.id, source: message.source, destination: message.destination };
-        return { ...cloneJson(item), message: metadata, fingerprint, pruned: true, ...(kind === "outbox" ? { receipt: null } : { result: null }) };
+        return { ...cloneJson(item), message: metadata, fingerprint, pruned: true, ...(kind === "inbox" ? { result: null } : {}) };
       };
       const nextOutbox = new Map([...this.outbox].map(([id, item]) => [id, prune(item, "outbox")]));
       const nextInbox = new Map([...this.inbox].map(([id, item]) => [id, prune(item, "inbox")]));
