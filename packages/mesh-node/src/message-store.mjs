@@ -299,6 +299,31 @@ export class FileMessageStore {
     return [...this.inbox.values()].filter((item) => item.status === "pending").map(cloneJson);
   }
 
+  getStats() {
+    this.#assertOpen();
+    const count = (items, status) => [...items.values()].filter((item) => item.status === status).length;
+    const usedBytes = this.journalBytes;
+    return {
+      journalBytes: usedBytes,
+      maxJournalBytes: this.maxJournalBytes,
+      remainingJournalBytes: Math.max(0, this.maxJournalBytes - usedBytes),
+      utilization: usedBytes / this.maxJournalBytes,
+      maxRecordBytes: this.maxRecordBytes,
+      outbox: {
+        total: this.outbox.size,
+        pending: count(this.outbox, "pending"),
+        delivered: count(this.outbox, "delivered"),
+        deadLetter: count(this.outbox, "dead-letter"),
+      },
+      inbox: {
+        total: this.inbox.size,
+        pending: count(this.inbox, "pending"),
+        completed: count(this.inbox, "completed"),
+      },
+      writeFailed: this.writeFailed,
+    };
+  }
+
   #assertOpen() {
     if (!this.handle) throw new Error("Message store is not open");
   }
