@@ -12,6 +12,33 @@ async function fixture(t) {
   return { directory, filePath: path.join(directory, "messages.journal") };
 }
 
+test("reports journal capacity and durable state counts without mutating the store", async (t) => {
+  const { filePath } = await fixture(t);
+  const store = await new FileMessageStore({ filePath, maxJournalBytes: 4096, maxRecordBytes: 2048 }).open();
+  await store.enqueue({ id: "pending-out", destination: "peer-b", payload: { value: 1 } });
+  await store.enqueue({ id: "delivered-out", destination: "peer-b", payload: { value: 2 } });
+  await store.markOutboxDelivered("delivered-out", { ok: true });
+  await store.acceptInbox({ id: "pending-in", source: "peer-a", destination: "peer-b", payload: { value: 3 } });
+  await store.acceptInbox({ id: "completed-in", source: "peer-a", destination: "peer-b", payload: { value: 4 } });
+  await store.markInboxCompleted("completed-in", { handled: true });
+
+  const stats = store.getStats();
+  assert.equal(stats.journalBytes, (await stat(filePath)).size);
+  assert.equal(stats.maxJournalBytes, 4096);
+  assert.equal(stats.remainingJournalBytes, 4096 - stats.journalBytes);
+  assert.equal(stats.utilization, stats.journalBytes / 4096);
+  assert.deepEqual(stats.outbox, { total: 2, pending: 1, delivered: 1, deadLetter: 0 });
+  assert.deepEqual(stats.inbox, { total: 2, pending: 1, completed: 1 });
+  assert.equal(stats.writeFailed, false);
+
+  await store.compact();
+  const compactedStats = store.getStats();
+  assert.equal(compactedStats.journalBytes, (await stat(filePath)).size);
+  assert.equal(compactedStats.outbox.total, 2);
+  assert.equal(compactedStats.inbox.total, 2);
+  await store.close();
+});
+
 test("persists outbox and inbox state across close and reopen", async (t) => {
   const { filePath } = await fixture(t);
   let store = await new FileMessageStore({ filePath }).open();
