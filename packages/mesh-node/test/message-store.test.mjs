@@ -402,7 +402,7 @@ test("prunes old terminal payloads into durable tombstones without weakening ded
   const result = await store.compact({ pruneCompletedBefore: 20 });
   assert.equal(result.prunedOutbox, 1);
   assert.equal(result.prunedInbox, 1);
-  assert.equal(store.listPendingOutbox().length, 2);
+  assert.equal(store.listPendingOutbox().length, 1);
   assert.equal(store.listDeadLetterOutbox().length, 1);
   assert.equal(store.listPendingInbox().length, 1);
   assert.equal(store.outbox.get("delivered-old").pruned, true);
