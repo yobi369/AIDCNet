@@ -1,5 +1,5 @@
 import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 
 function validId(id) {
@@ -8,6 +8,22 @@ function validId(id) {
 
 function cloneJson(value) {
   return JSON.parse(JSON.stringify(value));
+}
+
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function messageFingerprint(message) {
+  return createHash("sha256").update(canonicalJson(message)).digest("hex");
+}
+
+function isFingerprint(value) {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 }
 
 /**
@@ -127,14 +143,32 @@ export class FileMessageStore {
   }
 
 
-  async compact() {
+  async compact({ pruneCompletedBefore = null } = {}) {
     this.#assertWritable();
+    if (pruneCompletedBefore !== null && (!Number.isSafeInteger(pruneCompletedBefore) || pruneCompletedBefore < 0)) {
+      throw new RangeError("pruneCompletedBefore must be a non-negative safe integer or null");
+    }
     const operation = this.writeChain.then(async () => {
       this.#assertWritable();
+      const prune = (item, kind) => {
+        const timestamp = kind === "outbox" ? item.deliveredAt : item.completedAt;
+        const terminal = kind === "outbox" ? item.status === "delivered" : item.status === "completed";
+        if (pruneCompletedBefore === null || !terminal || !Number.isSafeInteger(timestamp) || timestamp >= pruneCompletedBefore || item.pruned) return cloneJson(item);
+        const message = item.message;
+        const fingerprint = item.fingerprint ?? messageFingerprint(message);
+        const metadata = kind === "outbox"
+          ? { id: message.id, destination: message.destination }
+          : { id: message.id, source: message.source, destination: message.destination };
+        return { ...cloneJson(item), message: metadata, fingerprint, pruned: true, ...(kind === "outbox" ? { receipt: null } : { result: null }) };
+      };
+      const nextOutbox = new Map([...this.outbox].map(([id, item]) => [id, prune(item, "outbox")]));
+      const nextInbox = new Map([...this.inbox].map(([id, item]) => [id, prune(item, "inbox")]));
+      const prunedOutbox = [...nextOutbox.values()].filter((item, index) => item.pruned && ![...this.outbox.values()][index]?.pruned).length;
+      const prunedInbox = [...nextInbox.values()].filter((item, index) => item.pruned && ![...this.inbox.values()][index]?.pruned).length;
       const snapshot = {
         type: "snapshot",
-        outbox: [...this.outbox.values()].map(cloneJson),
-        inbox: [...this.inbox.values()].map(cloneJson),
+        outbox: [...nextOutbox.values()].map(cloneJson),
+        inbox: [...nextInbox.values()].map(cloneJson),
       };
       const line = JSON.stringify(snapshot) + "\n";
       const bytes = Buffer.byteLength(line, "utf8");
@@ -158,9 +192,11 @@ export class FileMessageStore {
         this.handle = await open(this.filePath, "a+", 0o600);
         await this.handle.chmod(0o600);
         this.journalBytes = bytes;
+        this.outbox = nextOutbox;
+        this.inbox = nextInbox;
         const directoryHandle = await open(path.dirname(this.filePath), "r");
         try { await directoryHandle.sync(); } finally { await directoryHandle.close(); }
-        return { journalBytes: bytes, outboxEntries: this.outbox.size, inboxEntries: this.inbox.size };
+        return { journalBytes: bytes, outboxEntries: this.outbox.size, inboxEntries: this.inbox.size, prunedOutbox, prunedInbox };
       } catch (error) {
         if (replaced) this.writeFailed = true;
         if (tempHandle) await tempHandle.close().catch(() => {});
@@ -191,7 +227,7 @@ export class FileMessageStore {
     const record = { id: message.id, destination: message.destination, payload: cloneJson(message.payload) };
     const existing = this.outbox.get(record.id);
     if (existing) {
-      if (JSON.stringify(existing.message) !== JSON.stringify(record)) {
+      if ((existing.fingerprint ?? messageFingerprint(existing.message)) !== messageFingerprint(record)) {
         throw new Error("Outbox message ID already exists with different content");
       }
       return cloneJson(existing);
@@ -245,13 +281,14 @@ export class FileMessageStore {
     return cloneJson(this.outbox.get(id));
   }
 
-  async markOutboxDelivered(id, receipt = null) {
+  async markOutboxDelivered(id, receipt = null, { deliveredAt = Date.now() } = {}) {
     this.#assertOpen();
     if (!validId(id)) throw new TypeError("id must be a non-empty string");
+    if (!Number.isSafeInteger(deliveredAt) || deliveredAt < 0) throw new RangeError("deliveredAt must be a non-negative safe integer");
     const current = this.outbox.get(id);
     if (!current) throw new Error("Unknown outbox message");
     if (current.status === "delivered") return cloneJson(current);
-    await this.#append({ type: "outbox-delivered", id, receipt: receipt === null ? null : cloneJson(receipt) });
+    await this.#append({ type: "outbox-delivered", id, receipt: receipt === null ? null : cloneJson(receipt), deliveredAt });
     return cloneJson(this.outbox.get(id));
   }
 
@@ -275,7 +312,7 @@ export class FileMessageStore {
     };
     const existing = this.inbox.get(record.id);
     if (existing) {
-      if (JSON.stringify(existing.message) !== JSON.stringify(record)) {
+      if ((existing.fingerprint ?? messageFingerprint(existing.message)) !== messageFingerprint(record)) {
         throw new Error("Inbox message ID already exists with different content");
       }
       return { accepted: false, duplicate: true, status: existing.status, message: cloneJson(existing.message) };
@@ -284,13 +321,14 @@ export class FileMessageStore {
     return { accepted: true, duplicate: false, status: "pending", message: cloneJson(record) };
   }
 
-  async markInboxCompleted(id, result = null) {
+  async markInboxCompleted(id, result = null, { completedAt = Date.now() } = {}) {
     this.#assertOpen();
     if (!validId(id)) throw new TypeError("id must be a non-empty string");
+    if (!Number.isSafeInteger(completedAt) || completedAt < 0) throw new RangeError("completedAt must be a non-negative safe integer");
     const current = this.inbox.get(id);
     if (!current) throw new Error("Unknown inbox message");
     if (current.status === "completed") return cloneJson(current);
-    await this.#append({ type: "inbox-complete", id, result: result === null ? null : cloneJson(result) });
+    await this.#append({ type: "inbox-complete", id, result: result === null ? null : cloneJson(result), completedAt });
     return cloneJson(this.inbox.get(id));
   }
 
@@ -362,14 +400,16 @@ export class FileMessageStore {
       const outbox = new Map();
       const inbox = new Map();
       for (const item of event.outbox) {
-        if (!item?.message?.id || !validId(item.message.id) || !["pending", "delivered", "dead-letter"].includes(item.status)) {
+        if (!item?.message?.id || !validId(item.message.id) || !["pending", "delivered", "dead-letter"].includes(item.status) ||
+            (item.pruned ? (!isFingerprint(item.fingerprint) || item.status !== "delivered" || "payload" in item.message) : (!item.message.payload || typeof item.message.payload !== "object" || Array.isArray(item.message.payload)))) {
           throw new Error("Invalid outbox entry in message journal snapshot");
         }
         if (outbox.has(item.message.id)) throw new Error("Duplicate outbox ID in message journal snapshot");
         outbox.set(item.message.id, item);
       }
       for (const item of event.inbox) {
-        if (!item?.message?.id || !validId(item.message.id) || !["pending", "completed"].includes(item.status)) {
+        if (!item?.message?.id || !validId(item.message.id) || !["pending", "completed"].includes(item.status) ||
+            (item.pruned ? (!isFingerprint(item.fingerprint) || item.status !== "completed" || "payload" in item.message) : (!item.message.payload || typeof item.message.payload !== "object" || Array.isArray(item.message.payload)))) {
           throw new Error("Invalid inbox entry in message journal snapshot");
         }
         if (inbox.has(item.message.id)) throw new Error("Duplicate inbox ID in message journal snapshot");
@@ -427,7 +467,9 @@ export class FileMessageStore {
       if (!item || item.status !== "pending") {
         throw new Error("Journal delivers an unknown or non-pending outbox message");
       }
+      if (event.deliveredAt !== undefined && (!Number.isSafeInteger(event.deliveredAt) || event.deliveredAt < 0)) throw new Error("Journal contains an invalid delivery timestamp");
       item.status = "delivered";
+      item.deliveredAt = event.deliveredAt;
       item.receipt = event.receipt ?? null;
       item.nextAttemptAt = null;
       return;
@@ -448,7 +490,9 @@ export class FileMessageStore {
       if (!item || item.status !== "pending") {
         throw new Error("Journal completes an unknown or non-pending inbox message");
       }
+      if (event.completedAt !== undefined && (!Number.isSafeInteger(event.completedAt) || event.completedAt < 0)) throw new Error("Journal contains an invalid completion timestamp");
       item.status = "completed";
+      item.completedAt = event.completedAt;
       item.result = event.result ?? null;
       return;
     }
