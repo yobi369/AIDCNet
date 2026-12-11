@@ -27,8 +27,8 @@ test("reports journal capacity and durable state counts without mutating the sto
   assert.equal(stats.maxJournalBytes, 4096);
   assert.equal(stats.remainingJournalBytes, 4096 - stats.journalBytes);
   assert.equal(stats.utilization, stats.journalBytes / 4096);
-  assert.deepEqual(stats.outbox, { total: 2, pending: 1, delivered: 1, deadLetter: 0 });
-  assert.deepEqual(stats.inbox, { total: 2, pending: 1, completed: 1 });
+  assert.deepEqual(stats.outbox, { total: 2, pending: 1, delivered: 1, pruned: 0, deadLetter: 0 });
+  assert.deepEqual(stats.inbox, { total: 2, pending: 1, completed: 1, pruned: 0 });
   assert.equal(stats.writeFailed, false);
 
   await store.compact();
@@ -381,4 +381,73 @@ test("fails closed on duplicate inbox acceptance records", async (t) => {
   ];
   await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
   await assert.rejects(new FileMessageStore({ filePath }).open(), /invalid or duplicate inbox message/);
+});
+
+
+test("prunes old terminal payloads into durable tombstones without weakening deduplication", async (t) => {
+  const { filePath } = await fixture(t);
+  let store = await new FileMessageStore({ filePath }).open();
+
+  await store.enqueue({ id: "delivered-old", destination: "peer-b", payload: { value: 1 } });
+  await store.markOutboxDelivered("delivered-old", { acknowledged: true }, { deliveredAt: 10 });
+  await store.enqueue({ id: "pending-out", destination: "peer-b", payload: { value: 2 } });
+  await store.enqueue({ id: "dead-out", destination: "peer-b", payload: { value: 3 } });
+  await store.recordOutboxFailure("dead-out", { error: "offline", attemptedAt: 10, maxAttempts: 1 });
+
+  const completedMessage = { id: "completed-old", source: "peer-a", destination: "peer-b", payload: { value: 4 } };
+  await store.acceptInbox(completedMessage);
+  await store.markInboxCompleted("completed-old", { handled: true }, { completedAt: 10 });
+  await store.acceptInbox({ id: "pending-in", source: "peer-a", destination: "peer-b", payload: { value: 5 } });
+
+  const result = await store.compact({ pruneCompletedBefore: 20 });
+  assert.equal(result.prunedOutbox, 1);
+  assert.equal(result.prunedInbox, 1);
+  assert.equal(store.listPendingOutbox().length, 1);
+  assert.equal(store.listDeadLetterOutbox().length, 1);
+  assert.equal(store.listPendingInbox().length, 1);
+  assert.equal(store.outbox.get("delivered-old").pruned, true);
+  assert.equal("payload" in store.outbox.get("delivered-old").message, false);
+  assert.equal(store.inbox.get("completed-old").pruned, true);
+  assert.equal("payload" in store.inbox.get("completed-old").message, false);
+  await store.close();
+
+  store = await new FileMessageStore({ filePath }).open();
+  const duplicateOutbox = await store.enqueue({ id: "delivered-old", destination: "peer-b", payload: { value: 1 } });
+  assert.equal(duplicateOutbox.status, "delivered");
+  assert.equal(duplicateOutbox.pruned, true);
+  assert.deepEqual(duplicateOutbox.receipt, { acknowledged: true });
+  await assert.rejects(
+    store.enqueue({ id: "delivered-old", destination: "peer-b", payload: { value: 99 } }),
+    /different content/,
+  );
+
+  const duplicateInbox = await store.acceptInbox(completedMessage);
+  assert.equal(duplicateInbox.accepted, false);
+  assert.equal(duplicateInbox.duplicate, true);
+  assert.equal(duplicateInbox.status, "completed");
+  await assert.rejects(
+    store.acceptInbox({ ...completedMessage, payload: { value: 99 } }),
+    /different content/,
+  );
+  assert.equal(store.listPendingOutbox().some((item) => item.message.id === "pending-out"), true);
+  assert.equal(store.listDeadLetterOutbox().some((item) => item.message.id === "dead-out"), true);
+  await store.close();
+});
+
+test("does not prune legacy terminal records without persisted completion timestamps", async (t) => {
+  const { filePath } = await fixture(t);
+  const records = [
+    { type: "inbox-accept", message: { id: "legacy-in", source: "peer-a", destination: "peer-b", payload: { value: 1 } } },
+    { type: "inbox-complete", id: "legacy-in", result: null },
+    { type: "outbox-put", message: { id: "legacy-out", destination: "peer-b", payload: { value: 2 } } },
+    { type: "outbox-delivered", id: "legacy-out", receipt: { ok: true } },
+  ];
+  await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  const store = await new FileMessageStore({ filePath }).open();
+  const result = await store.compact({ pruneCompletedBefore: Date.now() + 1 });
+  assert.equal(result.prunedInbox, 0);
+  assert.equal(result.prunedOutbox, 0);
+  assert.equal(store.inbox.get("legacy-in").pruned, undefined);
+  assert.equal(store.outbox.get("legacy-out").pruned, undefined);
+  await store.close();
 });
