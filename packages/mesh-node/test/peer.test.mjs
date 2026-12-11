@@ -352,3 +352,35 @@ test("dead-letters exhausted durable sends and requires explicit redrive", async
   assert.equal(store.listDeadLetterOutbox().length, 0);
   assert.equal(store.listPendingOutbox().length, 0);
 });
+
+
+test("durable send returns the original receipt without retransmitting after outbox pruning", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "aidcnet-outbox-tombstone-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = await new FileMessageStore({ filePath: join(dir, "sender.journal") }).open();
+  t.after(() => store.close());
+
+  const peer = new MeshPeer({ id: "alice", allowInsecure: true, messageStore: store });
+  peer.registerPeer("bob", { port: 12345, secret: sharedSecret });
+  let sends = 0;
+  const receipt = { ok: true, id: "stable-send-id", remoteStatus: "completed" };
+  peer.send = async (_to, _payload, { id }) => {
+    sends += 1;
+    return { ...receipt, id };
+  };
+
+  const payload = { kind: "retention-test", value: 42 };
+  const first = await peer.sendDurable("bob", payload, { id: "stable-send-id" });
+  assert.deepEqual(first, receipt);
+  assert.equal(sends, 1);
+
+  await store.compact({ pruneCompletedBefore: Date.now() + 1 });
+  const replay = await peer.sendDurable("bob", payload, { id: "stable-send-id" });
+  assert.deepEqual(replay, receipt);
+  assert.equal(sends, 1, "a pruned delivered tombstone must prevent a second transport send");
+  await assert.rejects(
+    peer.sendDurable("bob", { kind: "retention-test", value: 99 }, { id: "stable-send-id" }),
+    /different content/,
+  );
+  assert.equal(sends, 1);
+});
