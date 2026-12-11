@@ -322,3 +322,36 @@ test("recovers a compacted snapshot after abrupt process termination", async (t)
   assert.equal(duplicate.status, "completed");
   await recovered.close();
 });
+
+
+test("fails closed on duplicate journal IDs and invalid state transitions", async (t) => {
+  const { filePath } = await fixture(t);
+  const records = [
+    { type: "outbox-put", message: { id: "dup", destination: "peer-b", payload: { value: 1 } } },
+    { type: "outbox-put", message: { id: "dup", destination: "peer-b", payload: { value: 2 } } },
+  ];
+  await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  await assert.rejects(new FileMessageStore({ filePath }).open(), /invalid or duplicate outbox message/);
+});
+
+test("rejects delivery transitions from dead-letter state in the journal", async (t) => {
+  const { filePath } = await fixture(t);
+  const records = [
+    { type: "outbox-put", message: { id: "dead", destination: "peer-b", payload: { value: 1 } } },
+    { type: "outbox-attempt", id: "dead", attempts: 1, attemptedAt: 10, error: "offline", maxAttempts: 1, backoffMs: 1000, nextAttemptAt: null, status: "dead-letter" },
+    { type: "outbox-delivered", id: "dead", receipt: { ok: true } },
+  ];
+  await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  await assert.rejects(new FileMessageStore({ filePath }).open(), /non-pending outbox message/);
+});
+
+test("fails closed on duplicate inbox acceptance records", async (t) => {
+  const { filePath } = await fixture(t);
+  const message = { id: "dup-in", source: "peer-a", destination: "peer-b", payload: { value: 1 } };
+  const records = [
+    { type: "inbox-accept", message },
+    { type: "inbox-accept", message: { ...message, payload: { value: 2 } } },
+  ];
+  await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  await assert.rejects(new FileMessageStore({ filePath }).open(), /invalid or duplicate inbox message/);
+});

@@ -356,7 +356,13 @@ export class FileMessageStore {
     }
     if (!event || typeof event !== "object") throw new Error("Invalid message journal event");
     if (event.type === "outbox-put" && event.message?.id) {
-      this.outbox.set(event.message.id, { message: event.message, status: "pending", receipt: null, attempts: 0, lastAttemptAt: null, lastError: null, nextAttemptAt: null });
+      const message = event.message;
+      if (!validId(message.id) || typeof message.destination !== "string" || !message.destination ||
+          !message.payload || typeof message.payload !== "object" || Array.isArray(message.payload) ||
+          this.outbox.has(message.id)) {
+        throw new Error("Journal contains an invalid or duplicate outbox message");
+      }
+      this.outbox.set(message.id, { message, status: "pending", receipt: null, attempts: 0, lastAttemptAt: null, lastError: null, nextAttemptAt: null });
       return;
     }
     if (event.type === "outbox-attempt" && event.id) {
@@ -393,19 +399,30 @@ export class FileMessageStore {
     }
     if (event.type === "outbox-delivered" && event.id) {
       const item = this.outbox.get(event.id);
-      if (!item) throw new Error("Journal marks an unknown outbox message delivered");
+      if (!item || item.status !== "pending") {
+        throw new Error("Journal delivers an unknown or non-pending outbox message");
+      }
       item.status = "delivered";
       item.receipt = event.receipt ?? null;
       item.nextAttemptAt = null;
       return;
     }
     if (event.type === "inbox-accept" && event.message?.id) {
-      this.inbox.set(event.message.id, { message: event.message, status: "pending", result: null });
+      const message = event.message;
+      if (!validId(message.id) || typeof message.source !== "string" || !message.source ||
+          typeof message.destination !== "string" || !message.destination ||
+          !message.payload || typeof message.payload !== "object" || Array.isArray(message.payload) ||
+          this.inbox.has(message.id)) {
+        throw new Error("Journal contains an invalid or duplicate inbox message");
+      }
+      this.inbox.set(message.id, { message, status: "pending", result: null });
       return;
     }
     if (event.type === "inbox-complete" && event.id) {
       const item = this.inbox.get(event.id);
-      if (!item) throw new Error("Journal completes an unknown inbox message");
+      if (!item || item.status !== "pending") {
+        throw new Error("Journal completes an unknown or non-pending inbox message");
+      }
       item.status = "completed";
       item.result = event.result ?? null;
       return;
