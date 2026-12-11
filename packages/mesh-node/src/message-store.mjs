@@ -351,12 +351,14 @@ export class FileMessageStore {
         total: this.outbox.size,
         pending: count(this.outbox, "pending"),
         delivered: count(this.outbox, "delivered"),
+        pruned: [...this.outbox.values()].filter((item) => item.pruned).length,
         deadLetter: count(this.outbox, "dead-letter"),
       },
       inbox: {
         total: this.inbox.size,
         pending: count(this.inbox, "pending"),
         completed: count(this.inbox, "completed"),
+        pruned: [...this.inbox.values()].filter((item) => item.pruned).length,
       },
       writeFailed: this.writeFailed,
     };
