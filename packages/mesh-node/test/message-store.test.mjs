@@ -441,7 +441,7 @@ test("does not prune legacy terminal records without persisted completion timest
     { type: "outbox-put", message: { id: "legacy-out", destination: "peer-b", payload: { value: 2 } } },
     { type: "outbox-delivered", id: "legacy-out", receipt: { ok: true } },
   ];
-  await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\\n") + "\\n");
+  await writeFile(filePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
   const store = await new FileMessageStore({ filePath }).open();
   const result = await store.compact({ pruneCompletedBefore: Date.now() + 1 });
   assert.equal(result.prunedInbox, 0);
