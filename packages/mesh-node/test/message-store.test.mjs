@@ -415,6 +415,7 @@ test("prunes old terminal payloads into durable tombstones without weakening ded
   const duplicateOutbox = await store.enqueue({ id: "delivered-old", destination: "peer-b", payload: { value: 1 } });
   assert.equal(duplicateOutbox.status, "delivered");
   assert.equal(duplicateOutbox.pruned, true);
+  assert.deepEqual(duplicateOutbox.receipt, { acknowledged: true });
   await assert.rejects(
     store.enqueue({ id: "delivered-old", destination: "peer-b", payload: { value: 99 } }),
     /different content/,
