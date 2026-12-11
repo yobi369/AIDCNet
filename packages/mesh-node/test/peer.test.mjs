@@ -259,6 +259,9 @@ test("durable send persists before transport and receiver deduplicates completed
   assert.equal(bobStore.listPendingInbox().length, 0);
   assert.equal(handled, 1);
 
+  await bobStore.compact({ pruneCompletedBefore: Date.now() + 1 });
+  assert.equal(bobStore.inbox.get("durable-message-1").pruned, true);
+
   const duplicateReceipt = await alice.send("bob", payload, { id: "durable-message-1" });
   assert.equal(duplicateReceipt.ok, true);
   assert.equal(handled, 1, "a completed durable inbox message must not invoke the handler twice");
